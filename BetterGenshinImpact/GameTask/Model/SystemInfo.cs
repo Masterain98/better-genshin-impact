@@ -48,13 +48,46 @@ namespace BetterGenshinImpact.GameTask.Model
         /// </summary>
         public Rect ScaleMax1080PCaptureRect { get; set; }
 
-        public Process GameProcess { get; }
+        public Process? GameProcess { get; }
 
         public string GameProcessName { get; }
 
         public int GameProcessId { get; }
 
         public DesktopRegion DesktopRectArea { get; }
+
+        /// <summary>
+        /// 网页云原神模式构造：没有真实游戏进程 / 窗口句柄，
+        /// 直接使用标准逻辑分辨率（默认 1920×1080）作为捕获区域。
+        /// </summary>
+        public SystemInfo(int width, int height, string processName)
+        {
+            DisplaySize = PrimaryScreen.WorkingArea;
+            DesktopRectArea = new DesktopRegion();
+
+            GameProcess = null;
+            GameProcessName = processName;
+            GameProcessId = 0;
+
+            if (width < 800 || height < 600)
+            {
+                throw new ArgumentException("网页云原神逻辑分辨率不得小于 800x600 ！");
+            }
+
+            GameScreenSize = new RECT(0, 0, width, height);
+
+            // 素材缩放比例不超过 1
+            if (width < 1920)
+            {
+                ZoomOutMax1080PRatio = width / 1920d;
+                AssetScale = ZoomOutMax1080PRatio;
+            }
+
+            ScaleTo1080PRatio = width / 1920d; // 1080P 为标准
+
+            CaptureAreaRect = new RECT(0, 0, width, height);
+            ScaleMax1080PCaptureRect = new Rect(0, 0, width, height);
+        }
 
         public SystemInfo(IntPtr hWnd)
         {

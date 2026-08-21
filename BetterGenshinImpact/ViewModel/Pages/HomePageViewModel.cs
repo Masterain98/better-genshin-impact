@@ -3,6 +3,7 @@ using BetterGenshinImpact.Core.Monitor;
 using BetterGenshinImpact.Core.Recognition.ONNX;
 using BetterGenshinImpact.Core.Script;
 using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using BetterGenshinImpact.GameTask.AutoFishing;
 using BetterGenshinImpact.Genshin.Paths;
 using BetterGenshinImpact.Helpers;
@@ -60,6 +61,13 @@ public partial class HomePageViewModel : ViewModel
 
     [ObservableProperty] [NotifyCanExecuteChangedFor(nameof(StopTriggerCommand))]
     private bool _stopButtonEnabled = true;
+
+    /// <summary>
+    /// 网页云原神模式下，BGI 已启动且桥接服务运行中时为真，用于显示网页控制台入口。
+    /// </summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(OpenWebConsoleCommand))]
+    private bool _webConsoleVisible;
 
     public AllConfig Config { get; set; }
 
@@ -192,6 +200,12 @@ public partial class HomePageViewModel : ViewModel
     [RelayCommand]
     private void OnStartCaptureTest()
     {
+        if (Config.CaptureMode.ToCaptureMode() == CaptureModes.WebCloudGenshin)
+        {
+            ThemedMessageBox.Error("网页云原神模式无需选取窗口，请直接点击「开始」");
+            return;
+        }
+
         var picker = new PickerWindow(true);
 
         if (picker.PickCaptureTarget(new WindowInteropHelper(UIDispatcherHelper.MainWindow).Handle, out var hWnd))
@@ -242,6 +256,26 @@ public partial class HomePageViewModel : ViewModel
     public async Task OnStartTriggerAsync()
     {
         await DisableGenshinHdrIfNeededAsync();
+
+        // 网页云原神模式无需查找/启动原神窗口，但需监听本地端口与 Chrome 扩展通信，先征询用户同意
+        if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
+        {
+            var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+            var confirmed = await ThemedMessageBox.QuestionAsync(
+                $"网页云原神模式需要在本机监听端口，以便与 Chrome 扩展建立桥接（接收画面 / 下发输入）：\n\n" +
+                $"  桥接地址：http://127.0.0.1:{cfg.Port}\n" +
+                $"  网页控制台：http://127.0.0.1:{cfg.Port}/console\n\n" +
+                "点击「是」将开放该端口并启动；点击「否」取消启动。",
+                "网页云原神模式 - 端口监听确认");
+            if (confirmed != System.Windows.MessageBoxResult.Yes)
+            {
+                _logger.LogInformation("用户取消了网页云原神模式的启动（端口监听未开启）");
+                return;
+            }
+
+            Start(IntPtr.Zero);
+            return;
+        }
 
         var hWnd = SystemControl.FindGenshinImpactHandle();
         if (hWnd == IntPtr.Zero)
@@ -317,6 +351,10 @@ public partial class HomePageViewModel : ViewModel
                 MaskWindow.Instance().RefreshPosition();
                 _mouseKeyMonitor.Subscribe(hWnd);
                 TaskDispatcherEnabled = true;
+                if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
+                {
+                    WebConsoleVisible = true;
+                }
             }
         }
     }
@@ -342,6 +380,22 @@ public partial class HomePageViewModel : ViewModel
         Stop();
     }
 
+    [RelayCommand]
+    private void OpenWebConsole()
+    {
+        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+        var url = $"http://127.0.0.1:{cfg.Port}/console";
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _logger.LogInformation("已在浏览器打开网页控制台：{Url}", url);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "打开网页控制台失败：{Url}", url);
+        }
+    }
+
     private void Stop()
     {
         lock (this)
@@ -349,6 +403,14 @@ public partial class HomePageViewModel : ViewModel
             if (TaskDispatcherEnabled)
             {
                 CancellationContext.Instance.Cancel(); // 取消独立任务的运行
+
+                // 网页云原神模式：关闭桥接服务，释放 HTTP / WS 端口并广播关闭信号
+                if (TaskContext.Instance().IsWebCloud)
+                {
+                    BrowserBridgeServer.Instance.Stop();
+                    _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+                }
+
                 _taskDispatcher.Stop();
                 if (_maskWindow != null && _maskWindow.IsExist())
                 {
@@ -361,6 +423,7 @@ public partial class HomePageViewModel : ViewModel
                 }
 
                 TaskDispatcherEnabled = false;
+                WebConsoleVisible = false;
                 _mouseKeyMonitor.Unsubscribe();
                 TaskContext.Instance().IsInitialized = false;
             }

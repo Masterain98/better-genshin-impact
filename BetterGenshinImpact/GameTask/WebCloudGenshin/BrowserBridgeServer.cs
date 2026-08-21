@@ -1,0 +1,612 @@
+using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.GameTask;
+using Microsoft.Extensions.Logging;
+using OpenCvSharp;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
+
+/// <summary>
+/// 网页云原神本地桥接服务。
+/// 作为 127.0.0.1 上的 WebSocket 服务端，等待 Chrome 扩展连接：
+/// - 接收扩展推送的二进制画面帧（JPEG/WebP），解码为 Mat 供 BetterGI 任务系统消费；
+/// - 接收扩展上报的状态 / 视口 / 心跳等控制消息；
+/// - 通过控制通道向扩展下发键鼠输入指令（由 ChromeCdpInputBackend 调用）。
+///
+/// 扩展端 control 与 frame 均连接到同一个 ws://127.0.0.1:PORT/bridge，
+/// 通过 hello 消息的 channel 字段区分。
+/// </summary>
+public sealed class BrowserBridgeServer : IDisposable
+{
+    private static readonly Lazy<BrowserBridgeServer> LazyInstance = new(() => new BrowserBridgeServer());
+
+    public static BrowserBridgeServer Instance => LazyInstance.Value;
+
+    private readonly ILogger<BrowserBridgeServer> _logger = App.GetLogger<BrowserBridgeServer>();
+
+    private HttpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private Task? _listenTask;
+
+    private readonly object _frameLock = new();
+    private Mat? _latestFrame;
+    private DateTime _lastFrameTime = DateTime.MinValue;
+
+    private volatile WebSocket? _controlSocket;
+    private volatile WebSocket? _frameSocket;
+
+    public string? SessionId { get; private set; }
+
+    public string CaptureState { get; private set; } = "Disconnected";
+
+    public double? LastFps { get; private set; }
+
+    public bool FrameConnected => _frameSocket?.State == WebSocketState.Open;
+
+    public bool ControlConnected => _controlSocket?.State == WebSocketState.Open;
+
+    public bool HasFrame
+    {
+        get
+        {
+            lock (_frameLock)
+            {
+                return _latestFrame != null;
+            }
+        }
+    }
+
+    public TimeSpan FrameAge => DateTime.Now - _lastFrameTime;
+
+    private BrowserBridgeServer()
+    {
+    }
+
+    /// <summary>
+    /// 启动桥接监听（幂等）。从 BrowserBridgeConfig 读取端口与 Token。
+    /// </summary>
+    public void EnsureStarted()
+    {
+        if (_listener != null)
+        {
+            return;
+        }
+
+        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+        _cts = new CancellationTokenSource();
+        _listener = new HttpListener();
+        _listener.Prefixes.Add($"http://127.0.0.1:{cfg.Port}/");
+        _listener.Start();
+        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+        _logger.LogInformation("► 网页云原神桥接服务已启动: 扩展通道 ws://127.0.0.1:{Port}/bridge，网页控制台 http://127.0.0.1:{Port}/console", cfg.Port);
+    }
+
+    private async Task ListenLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            HttpListenerContext ctx;
+            try
+            {
+                ctx = await _listener!.GetContextAsync();
+            }
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "桥接监听异常");
+                continue;
+            }
+
+            var path = ctx.Request.Url?.AbsolutePath ?? "/bridge";
+
+            if (ctx.Request.IsWebSocketRequest)
+            {
+                try
+                {
+                    var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                    if (path.Equals("/console", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 网页控制台客户端
+                        _ = Task.Run(() => HandleConsoleClientAsync(wsCtx.WebSocket, ct));
+                    }
+                    else
+                    {
+                        // Chrome 扩展桥接（control / frame 通道）
+                        _ = Task.Run(() => HandleClientAsync(wsCtx.WebSocket, ct));
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning(e, "WebSocket 升级失败");
+                    ctx.Response.StatusCode = 500;
+                    ctx.Response.Close();
+                }
+            }
+            else if (ctx.Request.HttpMethod == "GET" && IsConsolePageRequest(path))
+            {
+                // 提供网页云控制台页面
+                await ServeConsoleHtmlAsync(ctx, ct);
+            }
+            else
+            {
+                ctx.Response.StatusCode = 404;
+                ctx.Response.Close();
+            }
+        }
+    }
+
+    private static bool IsConsolePageRequest(string path)
+    {
+        return path.Equals("/", StringComparison.OrdinalIgnoreCase)
+            || path.Equals("/console", StringComparison.OrdinalIgnoreCase)
+            || path.Equals("/index.html", StringComparison.OrdinalIgnoreCase)
+            || path.Equals("/console.html", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task ServeConsoleHtmlAsync(HttpListenerContext ctx, CancellationToken ct)
+    {
+        try
+        {
+            var html = WebConsolePage.Html;
+            var bytes = Encoding.UTF8.GetBytes(html);
+            var buffer = new ArraySegment<byte>(bytes);
+            ctx.Response.ContentType = "text/html; charset=utf-8";
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(buffer, ct);
+            ctx.Response.OutputStream.Close();
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug(e, "提供网页控制台页面失败");
+            try
+            {
+                ctx.Response.StatusCode = 500;
+                ctx.Response.Close();
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+    }
+
+    /// <summary>
+    /// 处理一个网页控制台 WebSocket 客户端：先补发历史日志，再保持连接并转发实时日志。
+    /// 收到关闭或取消令牌触发即视为断开。
+    /// </summary>
+    private async Task HandleConsoleClientAsync(WebSocket ws, CancellationToken ct)
+    {
+        WebConsoleHub.Instance.RegisterClient(ws);
+        await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
+        try
+        {
+            await WebConsoleHub.Instance.SendHistoryAsync(ws, ct);
+
+            var buffer = new byte[1024];
+            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            {
+                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常关闭
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug(e, "网页控制台客户端处理异常");
+        }
+        finally
+        {
+            WebConsoleHub.Instance.UnregisterClient(ws);
+            await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
+            try
+            {
+                if (ws.State != WebSocketState.Closed)
+                {
+                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+
+            ws.Dispose();
+        }
+    }
+
+    private async Task HandleClientAsync(WebSocket ws, CancellationToken ct)
+    {
+        var buffer = new byte[65536];
+        using var ms = new MemoryStream();
+        try
+        {
+            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            {
+                WebSocketReceiveResult result;
+                ms.SetLength(0);
+                do
+                {
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                        return;
+                    }
+
+                    ms.Write(buffer, 0, result.Count);
+                }
+                while (!result.EndOfMessage);
+
+                if (result.MessageType == WebSocketMessageType.Binary)
+                {
+                    OnBinaryFrame(ms.ToArray());
+                }
+                else if (result.MessageType == WebSocketMessageType.Text)
+                {
+                    await OnTextMessageAsync(ws, Encoding.UTF8.GetString(ms.ToArray()), ct);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常关闭
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "桥接客户端处理异常");
+        }
+        finally
+        {
+            if (ReferenceEquals(_controlSocket, ws))
+            {
+                _controlSocket = null;
+            }
+
+            if (ReferenceEquals(_frameSocket, ws))
+            {
+                _frameSocket = null;
+            }
+
+            try
+            {
+                if (ws.State != WebSocketState.Closed)
+                {
+                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+
+            ws.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 解析二进制帧头：
+    /// magic(uint32) proto(uint16) codec(uint8) flags(uint8) seq(uint32) ts(f64)
+    /// width(uint16) height(uint16) vpRev(uint32) sidLen(uint16) sid(utf8) payloadLen(uint32) payload
+    /// 固定头 34 字节，之后是 sessionId，再之后 4 字节 payloadLength，最后是 payload。
+    /// </summary>
+    private void OnBinaryFrame(byte[] data)
+    {
+        if (data.Length < 34)
+        {
+            return;
+        }
+
+        int sidLen = BitConverter.ToUInt16(data, 28);          // 小端
+        int headerAndSid = 34 + sidLen;
+        if (data.Length < headerAndSid + 4)
+        {
+            _logger.LogWarning("桥接帧头长度异常，丢弃（data={Data}, sidLen={SidLen}）", data.Length, sidLen);
+            return;
+        }
+
+        int payloadLen = BitConverter.ToInt32(data, 30 + sidLen); // 小端
+        int payloadStart = headerAndSid;
+        if (payloadStart + payloadLen > data.Length)
+        {
+            _logger.LogWarning("桥接帧长度异常，丢弃（data={Data}, payload={Payload}）", data.Length, payloadLen);
+            return;
+        }
+
+        byte codec = data[6];
+        var payload = new byte[payloadLen];
+        Array.Copy(data, payloadStart, payload, 0, payloadLen);
+
+        Mat? mat = null;
+        if (codec is 0 or 1) // JPEG 或 WEBP
+        {
+            mat = Cv2.ImDecode(payload, ImreadModes.Color);
+        }
+        else
+        {
+            // H.264 视频路径需 BetterGI 侧 WebCodecs VideoDecoder 支持，当前仅解码 JPEG/WebP。
+            _logger.LogWarning("桥接收到暂不支持的编码 codec={Codec}（BetterGI 当前仅解码 JPEG/WebP）", codec);
+            return;
+        }
+
+        if (mat == null || mat.Empty())
+        {
+            mat?.Dispose();
+            _logger.LogWarning("桥接帧解码失败");
+            return;
+        }
+
+        // 统一缩放到配置的逻辑分辨率（默认 1920×1080），保证后续模板识别的坐标系一致。
+        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+        if (mat.Width != cfg.LogicalWidth || mat.Height != cfg.LogicalHeight)
+        {
+            var resized = new Mat();
+            Cv2.Resize(mat, resized, new OpenCvSharp.Size(cfg.LogicalWidth, cfg.LogicalHeight));
+            mat.Dispose();
+            mat = resized;
+        }
+
+        lock (_frameLock)
+        {
+            _latestFrame?.Dispose();
+            _latestFrame = mat;
+            _lastFrameTime = DateTime.Now;
+        }
+    }
+
+    private async Task OnTextMessageAsync(WebSocket ws, string text, CancellationToken ct)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(text);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var typeProp) || typeProp.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            var type = typeProp.GetString();
+            switch (type)
+            {
+                case "hello":
+                    await HandleHelloAsync(ws, root);
+                    break;
+                case "capture_status":
+                    if (root.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String)
+                    {
+                        CaptureState = s.GetString()!;
+                    }
+
+                    if (root.TryGetProperty("fps", out var f) && f.ValueKind == JsonValueKind.Number)
+                    {
+                        LastFps = f.GetDouble();
+                    }
+
+                    break;
+                case "viewport_changed":
+                    // 扩展负责坐标转换，这里仅记录用于状态展示。
+                    if (root.TryGetProperty("sessionId", out var vpSid) && vpSid.ValueKind == JsonValueKind.String)
+                    {
+                        SessionId = vpSid.GetString();
+                    }
+
+                    break;
+                case "heartbeat":
+                    // 扩展主动心跳；BetterGI 侧可在此更新活跃度，当前无需回复。
+                    break;
+                case "debugger_detached":
+                    _logger.LogWarning("桥接报告 debugger_detached：{Reason}",
+                        root.TryGetProperty("reason", out var r) ? r.GetString() : string.Empty);
+                    CaptureState = "DebuggerDetached";
+                    break;
+                case "session_error":
+                    _logger.LogWarning("桥接报告 session_error：{Error}",
+                        root.TryGetProperty("error", out var e) ? e.GetString() : string.Empty);
+                    break;
+                default:
+                    _logger.LogDebug("桥接收到未处理消息类型: {Type}", type);
+                    break;
+            }
+        }
+    }
+
+    private async Task HandleHelloAsync(WebSocket ws, JsonElement root)
+    {
+        var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+        var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
+        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+
+        if (!string.IsNullOrEmpty(cfg.Token))
+        {
+            var tok = root.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : string.Empty;
+            if (tok != cfg.Token)
+            {
+                _logger.LogWarning("桥接握手 Token 无效，拒绝连接");
+                await SendJsonAsync(ws, new Dictionary<string, object?>
+                {
+                    ["type"] = "hello_ack",
+                    ["accepted"] = false,
+                    ["error"] = "TOKEN_INVALID",
+                });
+                return;
+            }
+        }
+
+        SessionId = sessionId;
+        if (channel == "control")
+        {
+            _controlSocket = ws;
+        }
+        else if (channel == "frame")
+        {
+            _frameSocket = ws;
+        }
+
+        _logger.LogInformation("► 桥接握手成功：channel={Channel}, sessionId={SessionId}", channel, sessionId);
+
+        var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0";
+        await SendJsonAsync(ws, new Dictionary<string, object?>
+        {
+            ["type"] = "hello_ack",
+            ["protocolVersion"] = 1,
+            ["bgiVersion"] = version,
+            ["accepted"] = true,
+            ["logicalWidth"] = cfg.LogicalWidth,
+            ["logicalHeight"] = cfg.LogicalHeight,
+            ["targetFps"] = cfg.TargetFps,
+            ["frameCodec"] = "jpeg",
+        });
+
+        // 通知扩展开始捕获（扩展通常已在连接后推送帧，这里仅作显式确认）。
+        await SendJsonAsync(ws, new Dictionary<string, object?>
+        {
+            ["type"] = "start_capture",
+            ["sessionId"] = sessionId,
+        });
+    }
+
+    /// <summary>
+    /// 向控制通道下发一条输入/控制消息（由 ChromeCdpInputBackend 调用）。
+    /// </summary>
+    public async Task SendControlAsync(object message)
+    {
+        var ws = _controlSocket;
+        if (ws == null || ws.State != WebSocketState.Open)
+        {
+            _logger.LogWarning("桥接控制通道未连接，无法下发输入指令");
+            return;
+        }
+
+        await SendJsonAsync(ws, message);
+    }
+
+    private async Task SendJsonAsync(WebSocket ws, object message)
+    {
+        if (ws?.State != WebSocketState.Open)
+        {
+            return;
+        }
+
+        try
+        {
+            var json = JsonSerializer.Serialize(message);
+            var bytes = Encoding.UTF8.GetBytes(json);
+            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "桥接发送失败");
+        }
+    }
+
+    /// <summary>
+    /// 取出最新一帧的副本（调用方负责 Dispose）。无帧时返回 null。
+    /// </summary>
+    public Mat? GetLatestFrame()
+    {
+        lock (_frameLock)
+        {
+            return _latestFrame?.Clone();
+        }
+    }
+
+    /// <summary>
+    /// 当前桥接会话的取消令牌。各模块可观测此令牌以获知「网页云原神会话已结束 / 进入关闭状态」。
+    /// 仅在 <see cref="EnsureStarted"/> 之后有效；停止后变为已取消状态。
+    /// </summary>
+    public CancellationToken SessionToken => _cts?.Token ?? CancellationToken.None;
+
+    public void Stop()
+    {
+        // 通知 Chrome 扩展进入关闭状态（停止推送画面 / 释放资源）。
+        try
+        {
+            if (_controlSocket?.State == WebSocketState.Open)
+            {
+                _ = SendControlAsync(new Dictionary<string, object?>
+                {
+                    ["type"] = "shutdown",
+                    ["reason"] = "bgi_stop",
+                });
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+
+        // 通知网页控制台客户端服务即将停止。
+        try
+        {
+            _ = WebConsoleHub.Instance.BroadcastAsync(new { type = "server_shutdown" });
+        }
+        catch
+        {
+            // ignore
+        }
+
+        // 取消会话令牌，使所有观测该令牌的模块进入关闭状态。
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        // 关闭 HTTP / WS 监听端口。
+        try
+        {
+            _listener?.Stop();
+            _listener?.Close();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        _listener = null;
+        _cts = null;
+        _controlSocket = null;
+        _frameSocket = null;
+        lock (_frameLock)
+        {
+            _latestFrame?.Dispose();
+            _latestFrame = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        GC.SuppressFinalize(this);
+    }
+}

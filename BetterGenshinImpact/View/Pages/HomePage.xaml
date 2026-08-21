@@ -340,6 +340,32 @@
             </StackPanel>
         </ui:CardExpander>
 
+        <!--  网页云原神 - 网页控制台入口  -->
+        <ui:CardControl Margin="0,0,0,12"
+                        Icon="{ui:SymbolIcon Globe24}"
+                        Visibility="{Binding WebConsoleVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <ui:CardControl.Header>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  FontTypography="Body"
+                                  Text="网页云控制台"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="在浏览器中查看 BGI 的工作日志与进度（仅网页云原神模式运行时显示）"
+                                  TextWrapping="Wrap" />
+                </Grid>
+            </ui:CardControl.Header>
+            <ui:Button Margin="0,0,36,0"
+                       Command="{Binding OpenWebConsoleCommand}"
+                       Content="打开网页控制台"
+                       Icon="{ui:SymbolIcon Open24}" />
+        </ui:CardControl>
+
         <!--  原神，启动！  -->
         <ui:CardExpander Margin="0,0,0,12"
                          ContentPadding="0"

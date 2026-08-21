@@ -2,9 +2,11 @@ using System;
 using System.Drawing;
 using System.Threading;
 using System.Threading.Tasks;
+using BetterGenshinImpact.Core.Script;
 using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.Model.Area;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using Fischless.GameCapture;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
@@ -96,6 +98,12 @@ public class TaskControl
 
     private static void CheckAndActivateGameWindow()
     {
+        // 网页云原神模式：没有真实游戏窗口，禁止尝试激活窗口或向前台应用发送输入
+        if (TaskContext.Instance().IsWebCloud)
+        {
+            return;
+        }
+
         if (!TaskContext.Instance().Config.OtherConfig.RestoreFocusOnLostEnabled)
         {
             if (!SystemControl.IsGenshinImpactActiveByProcess())
@@ -271,6 +279,13 @@ public class TaskControl
 
     public static Mat CaptureGameImage(IGameCapture? gameCapture)
     {
+        // 网页云原神：扩展尚未连接 / 尚未推送画面时，画面帧为空属正常等待状态。
+        // 先阻塞等待有效帧就绪（受取消令牌与超时约束），避免下游等待主界面 / 执行任务时误报“截图失败”。
+        if (TaskContext.Instance().IsWebCloud && !WaitForWebCloudFrame())
+        {
+            throw new Exception("网页云原神画面未就绪：Chrome 扩展尚未连接或游戏页面未激活，无法获取截图。请确认网页云原神扩展已连接本机桥接服务。");
+        }
+
         var captureFrame = gameCapture?.Capture();
         var image = captureFrame?.Frame;
         if (image == null)
@@ -297,6 +312,49 @@ public class TaskControl
         {
             return image;
         }
+    }
+
+    /// <summary>
+    /// 网页云原神：等待 Chrome 扩展连接并推送首帧有效画面。扩展连接为异步过程，
+    /// 此处阻塞等待，使上层“等待主界面 / 执行任务”等逻辑无需关心桥接就绪时机，
+    /// 任何启动入口（首页启动、脚本组运行、调度器等）都能统一兼容。
+    /// </summary>
+    /// <returns>是否在超时前拿到有效帧</returns>
+    private static bool WaitForWebCloudFrame()
+    {
+        var server = BrowserBridgeServer.Instance;
+        if (server.FrameConnected && server.HasFrame)
+        {
+            return true;
+        }
+
+        const int timeoutMs = 30_000;
+        const int intervalMs = 200;
+        var waited = 0;
+        var logged = false;
+        while (waited < timeoutMs / intervalMs)
+        {
+            if (CancellationContext.Instance.IsCancellationRequested)
+            {
+                return server.FrameConnected && server.HasFrame;
+            }
+
+            if (server.FrameConnected && server.HasFrame)
+            {
+                return true;
+            }
+
+            if (!logged)
+            {
+                logged = true;
+                Logger.LogInformation("等待 Chrome 扩展连接并推送画面帧（网页云原神桥接尚未就绪）…");
+            }
+
+            Thread.Sleep(intervalMs);
+            waited++;
+        }
+
+        return server.FrameConnected && server.HasFrame;
     }
 
     public static Mat? CaptureGameImageNoRetry(IGameCapture? gameCapture)

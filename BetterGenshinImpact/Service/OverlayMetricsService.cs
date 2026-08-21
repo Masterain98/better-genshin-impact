@@ -340,7 +340,7 @@ public sealed class OverlayMetricsService : IDisposable
         try
         {
             var context = TaskContext.Instance();
-            if (!context.IsInitialized || context.SystemInfo.GameProcess.HasExited)
+            if (!context.IsInitialized || context.SystemInfo.GameProcess?.HasExited == true)
             {
                 return null;
             }

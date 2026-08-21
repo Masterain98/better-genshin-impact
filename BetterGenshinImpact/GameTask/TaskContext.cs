@@ -1,6 +1,7 @@
 using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.GameTask.Model;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using BetterGenshinImpact.Genshin.Settings;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Service;
@@ -44,6 +45,22 @@ namespace BetterGenshinImpact.GameTask
             IsInitialized = true;
         }
 
+        /// <summary>
+        /// 网页云原神模式初始化：没有真实窗口句柄 / 进程，
+        /// 使用标准逻辑分辨率，并准备 CDP 输入后端。
+        /// </summary>
+        public void InitForWeb()
+        {
+            GameHandle = IntPtr.Zero;
+            PostMessageSimulator = new ChromeCdpPostMessageSimulator(IntPtr.Zero);
+            var cfg = Config.BrowserBridgeConfig;
+            SystemInfo = new SystemInfo(cfg.LogicalWidth, cfg.LogicalHeight, "WebCloudGenshin");
+            DpiScale = DpiHelper.ScaleY;
+            TargetType = GameTargetType.WebCloudGenshin;
+            Input = new ChromeCdpInputBackend();
+            IsInitialized = true;
+        }
+
         public bool IsInitialized { get; set; }
 
         public IntPtr GameHandle { get; set; }
@@ -55,6 +72,21 @@ namespace BetterGenshinImpact.GameTask
         public float DpiScale { get; set; }
 
         public ISystemInfo SystemInfo { get; set; }
+
+        /// <summary>
+        /// 当前运行目标类型（本地原神 / PC 云原神 / 网页云原神）。
+        /// </summary>
+        public GameTargetType TargetType { get; set; } = GameTargetType.LocalGenshin;
+
+        /// <summary>
+        /// 是否为网页云原神后端（决定捕获 / 输入 / 前台检查等行为差异）。
+        /// </summary>
+        public bool IsWebCloud => TargetType == GameTargetType.WebCloudGenshin;
+
+        /// <summary>
+        /// 网页云原神输入后端（仅 WebCloud 模式非空）。
+        /// </summary>
+        public ChromeCdpInputBackend? Input { get; set; }
 
         public AllConfig Config
         {

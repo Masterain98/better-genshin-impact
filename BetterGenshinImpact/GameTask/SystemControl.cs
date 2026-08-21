@@ -215,6 +215,20 @@ public class SystemControl
     }
 
     /// <summary>
+    /// 获取游戏分辨率（网页云原神模式下返回逻辑分辨率，避免 GameHandle 为空时返回 0x0）。
+    /// </summary>
+    public static RECT GetGameScreenRect()
+    {
+        var ctx = TaskContext.Instance();
+        if (ctx.IsWebCloud)
+        {
+            return ctx.SystemInfo.GameScreenSize;
+        }
+
+        return GetGameScreenRect(ctx.GameHandle);
+    }
+
+    /// <summary>
     /// GetWindowRect or GetGameScreenRect
     /// </summary>
     /// <param name="hWnd"></param>

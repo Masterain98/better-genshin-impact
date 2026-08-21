@@ -8,6 +8,10 @@ namespace BetterGenshinImpact.Core.Simulator;
 ///     虚拟键代码
 ///     https://learn.microsoft.com/zh-cn/windows/win32/inputdev/virtual-key-codes
 ///     User32.VK.VK_SPACE 键盘空格键
+///
+///     注意：所有公共方法均为 virtual，以便网页云原神模式下由
+///     <see cref="BetterGenshinImpact.GameTask.WebCloudGenshin.ChromeCdpPostMessageSimulator"/>
+///     重写，把后台键鼠输入改走 Chrome 桥接（行为对本地 / PC 云原神模式不变）。
 /// </summary>
 public class PostMessageSimulator
 {
@@ -30,7 +34,7 @@ public class PostMessageSimulator
     /// </summary>
     /// <param name="x"></param>
     /// <param name="y"></param>
-    public PostMessageSimulator LeftButtonClick(int x, int y)
+    public virtual PostMessageSimulator LeftButtonClick(int x, int y)
     {
         IntPtr p = (y << 16) | x;
         User32.PostMessage(_hWnd, WM_LBUTTONDOWN, IntPtr.Zero, p);
@@ -44,7 +48,7 @@ public class PostMessageSimulator
     /// </summary>
     /// <param name="x"></param>
     /// <param name="y"></param>
-    public PostMessageSimulator LeftButtonClickBackground(int x, int y)
+    public virtual PostMessageSimulator LeftButtonClickBackground(int x, int y)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         var p = MakeLParam(x, y);
@@ -56,7 +60,7 @@ public class PostMessageSimulator
 
     public static int MakeLParam(int x, int y) => (y << 16) | (x & 0xFFFF);
 
-    public PostMessageSimulator LeftButtonClick()
+    public virtual PostMessageSimulator LeftButtonClick()
     {
         IntPtr p = (16 << 16) | 16;
         User32.PostMessage(_hWnd, WM_LBUTTONDOWN, IntPtr.Zero, p);
@@ -65,7 +69,7 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator LeftButtonClickBackground()
+    public virtual PostMessageSimulator LeftButtonClickBackground()
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         IntPtr p = (16 << 16) | 16;
@@ -78,7 +82,7 @@ public class PostMessageSimulator
     /// <summary>
     ///     默认位置左键按下
     /// </summary>
-    public PostMessageSimulator LeftButtonDown()
+    public virtual PostMessageSimulator LeftButtonDown()
     {
         User32.PostMessage(_hWnd, WM_LBUTTONDOWN, IntPtr.Zero);
         return this;
@@ -87,7 +91,7 @@ public class PostMessageSimulator
     /// <summary>
     ///     默认位置左键释放
     /// </summary>
-    public PostMessageSimulator LeftButtonUp()
+    public virtual PostMessageSimulator LeftButtonUp()
     {
         User32.PostMessage(_hWnd, WM_LBUTTONUP, IntPtr.Zero);
         return this;
@@ -96,7 +100,7 @@ public class PostMessageSimulator
     /// <summary>
     ///     默认位置右键按下
     /// </summary>
-    public PostMessageSimulator RightButtonDown()
+    public virtual PostMessageSimulator RightButtonDown()
     {
         User32.PostMessage(_hWnd, WM_RBUTTONDOWN, IntPtr.Zero);
         return this;
@@ -105,13 +109,13 @@ public class PostMessageSimulator
     /// <summary>
     ///     默认位置右键释放
     /// </summary>
-    public PostMessageSimulator RightButtonUp()
+    public virtual PostMessageSimulator RightButtonUp()
     {
         User32.PostMessage(_hWnd, WM_RBUTTONUP, IntPtr.Zero);
         return this;
     }
 
-    public PostMessageSimulator RightButtonClick()
+    public virtual PostMessageSimulator RightButtonClick()
     {
         IntPtr p = (16 << 16) | 16;
         User32.PostMessage(_hWnd, WM_RBUTTONDOWN, IntPtr.Zero, p);
@@ -120,7 +124,7 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator KeyPress(User32.VK vk)
+    public virtual PostMessageSimulator KeyPress(User32.VK vk)
     {
         //User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
@@ -129,7 +133,7 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator KeyPress(User32.VK vk, int ms)
+    public virtual PostMessageSimulator KeyPress(User32.VK vk, int ms)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
         Thread.Sleep(ms);
@@ -138,7 +142,7 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator LongKeyPress(User32.VK vk)
+    public virtual PostMessageSimulator LongKeyPress(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
         Thread.Sleep(1000);
@@ -147,19 +151,19 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator KeyDown(User32.VK vk)
+    public virtual PostMessageSimulator KeyDown(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
         return this;
     }
 
-    public PostMessageSimulator KeyUp(User32.VK vk)
+    public virtual PostMessageSimulator KeyUp(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYUP, (nint)vk, unchecked((nint)0xc01e0001));
         return this;
     }
 
-    public PostMessageSimulator KeyPressBackground(User32.VK vk)
+    public virtual PostMessageSimulator KeyPressBackground(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
@@ -168,21 +172,21 @@ public class PostMessageSimulator
         return this;
     }
 
-    public PostMessageSimulator KeyDownBackground(User32.VK vk)
+    public virtual PostMessageSimulator KeyDownBackground(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYDOWN, (nint)vk, 0x1e0001);
         return this;
     }
 
-    public PostMessageSimulator KeyUpBackground(User32.VK vk)
+    public virtual PostMessageSimulator KeyUpBackground(User32.VK vk)
     {
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_ACTIVATE, 1, 0);
         User32.PostMessage(_hWnd, User32.WindowMessage.WM_KEYUP, (nint)vk, unchecked((nint)0xc01e0001));
         return this;
     }
 
-    public PostMessageSimulator Sleep(int ms)
+    public virtual PostMessageSimulator Sleep(int ms)
     {
         Thread.Sleep(ms);
         return this;
