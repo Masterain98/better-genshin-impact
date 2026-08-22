@@ -260,10 +260,6 @@ public sealed class BrowserBridgeServer : IDisposable
                string.Equals(request.QueryString["token"], _sessionAuthenticationToken, StringComparison.Ordinal);
     }
 
-    /// <summary>
-    /// 浏览器会自动携带不可伪造的 Origin。允许扩展页面与桥接控制台同源页面；
-    /// 非浏览器客户端通常不携带 Origin，仍由可选 Token 完成认证。
-    /// </summary>
     private static bool IsAllowedOrigin(HttpListenerRequest request)
     {
         var originValue = request.Headers["Origin"];
