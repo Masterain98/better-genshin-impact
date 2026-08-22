@@ -278,7 +278,7 @@ public partial class HomePageViewModel : ViewModel
     {
         if (Config.CaptureMode.ToCaptureMode() == CaptureModes.WebCloudGenshin)
         {
-            ThemedMessageBox.Error("网页云原神模式无需选取窗口，请直接点击「开始」");
+            ThemedMessageBox.Error("网页云原神模式无需选取窗口，请直接点击「启动」");
             return;
         }
 
@@ -331,17 +331,24 @@ public partial class HomePageViewModel : ViewModel
     [RelayCommand(CanExecute = nameof(CanStartTrigger))]
     public async Task OnStartTriggerAsync()
     {
-        await DisableGenshinHdrIfNeededAsync();
-
         // Chromium 桥接插件模式无需查找/启动原神窗口，但需监听本地端口与 Chrome 扩展通信，先征询用户同意
         if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
         {
             var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+            var localHost = cfg.ListenAddress == "0.0.0.0" ? "127.0.0.1" : cfg.ListenAddress;
+            var tokenQuery = string.IsNullOrEmpty(cfg.Token) ? string.Empty : $"?token={Uri.EscapeDataString(cfg.Token)}";
+            var lanEndpoints = ListenAddressOptions.Select(x => x.Value)
+                .Where(x => x != "127.0.0.1" && x != "0.0.0.0")
+                .Select(x => $"http://{x}:{cfg.Port}")
+                .ToArray();
+            var remoteAddressHint = cfg.ListenAddress == "0.0.0.0" && lanEndpoints.Length > 0
+                ? $"\n  局域网地址：{string.Join("、", lanEndpoints)}"
+                : string.Empty;
             var confirmed = await ThemedMessageBox.QuestionAsync(
                 $"Chromium 桥接插件模式需要监听端口，以便与 Chrome 扩展建立桥接（接收画面 / 下发输入）：\n\n" +
                 $"  监听地址：{cfg.ListenAddress}\n" +
-                $"  桥接地址：http://{cfg.ListenAddress}:{cfg.Port}\n" +
-                $"  网页控制台：http://{cfg.ListenAddress}:{cfg.Port}/console\n\n" +
+                $"  本机桥接地址：http://{localHost}:{cfg.Port}\n" +
+                $"  本机网页控制台：http://{localHost}:{cfg.Port}/console{tokenQuery}{remoteAddressHint}\n\n" +
                 "点击「是」将开放该端口并启动；点击「否」取消启动。\n" +
                 "（监听全部网卡/具体 IP 时若启动失败，请以管理员身份运行或预先注册 netsh http urlacl）",
                 "Chromium 桥接插件 - 端口监听确认");
@@ -354,6 +361,8 @@ public partial class HomePageViewModel : ViewModel
             Start(IntPtr.Zero);
             return;
         }
+
+        await DisableGenshinHdrIfNeededAsync();
 
         var hWnd = SystemControl.FindGenshinImpactHandle();
         if (hWnd == IntPtr.Zero)

@@ -390,10 +390,10 @@ namespace BetterGenshinImpact.ViewModel
 
             if (Config?.MaskWindowConfig.IsOverlayMetricEnabled(OverlayMetricItem.GameFps) == true && !_fpsStarted)
             {
-                _fpsStarted = true;
                 if (TaskContext.Instance().IsWebCloud)
                 {
                     // 网页云原神模式没有真实游戏窗口 / 进程，PresentMon 无法按 PID 附加，跳过 FPS 采样避免异常。
+                    _fpsStarted = true;
                     _logger.LogDebug("网页云原神模式无游戏进程，跳过 PresentMon FPS 采样");
                 }
                 else
@@ -402,6 +402,7 @@ namespace BetterGenshinImpact.ViewModel
                     User32.GetWindowThreadProcessId(targetHWnd, out var pid);
                     if (targetHWnd != IntPtr.Zero && pid != 0)
                     {
+                        _fpsStarted = true;
                         // FPS 由 PresentMon 长任务持续采样，只有用户勾选游戏帧率时才启动一次，避免无意义后台采样。
                         Task.Run(async () =>
                         {

@@ -136,7 +136,7 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
                 var prevManualGc = DateTime.MinValue;
                 while (!ct.IsCancellationRequested)
                 {
-                    if (!SystemControl.IsGenshinImpactActiveByProcess())
+                    if (!TaskContext.Instance().IsWebCloud && !SystemControl.IsGenshinImpactActiveByProcess())
                     {
                         var name = SystemControl.GetActiveByProcess();
                         _logger.LogWarning($"当前获取焦点的窗口为: {name}，不是原神，停止执行");

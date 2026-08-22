@@ -85,8 +85,9 @@ public static class WebConsolePage
   function append(entry) {
     var row = document.createElement('div');
     row.className = 'row';
-    var ts = new Date(entry.Timestamp).toLocaleTimeString('zh-CN', { hour12: false }) + '.' +
-      String((entry.Timestamp % 1).toFixed(3)).slice(2, 5);
+    var date = new Date(entry.Timestamp);
+    var ts = date.toLocaleTimeString('zh-CN', { hour12: false }) + '.' +
+      String(date.getMilliseconds()).padStart(3, '0');
     var t = document.createElement('span'); t.className = 't'; t.textContent = ts;
     var lv = document.createElement('span'); lv.className = 'lv ' + (entry.Level || 'Information'); lv.textContent = entry.Level || '';
     var src = document.createElement('span'); src.className = 'src'; src.textContent = entry.Source || '';
