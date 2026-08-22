@@ -35,7 +35,15 @@ public class Simulation
     {
         if (TaskContext.Instance().IsWebCloud)
         {
-            TaskContext.Instance().Input?.ReleaseAllAsync().GetAwaiter().GetResult();
+            try
+            {
+                TaskContext.Instance().Input?.ReleaseAllAsync().Wait(TimeSpan.FromMilliseconds(500));
+            }
+            catch (Exception e)
+            {
+                TaskControl.Logger.LogDebug(e, "释放网页输入状态失败");
+            }
+
             return;
         }
 

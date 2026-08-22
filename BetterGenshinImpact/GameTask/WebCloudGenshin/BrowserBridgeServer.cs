@@ -3,6 +3,7 @@ using BetterGenshinImpact.GameTask;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -41,8 +42,11 @@ public sealed class BrowserBridgeServer : IDisposable
     private Task? _listenTask;
     private readonly object _lifecycleLock = new();
     private CancellationToken _sessionToken = new(true);
+    private int _sessionGeneration;
     private string _sessionAuthenticationToken = string.Empty;
     private int _sessionTargetFps = 30;
+    private int _sessionLogicalWidth = 1920;
+    private int _sessionLogicalHeight = 1080;
     private volatile bool _hasReceivedFrameInSession;
 
     private readonly object _frameLock = new();
@@ -54,24 +58,60 @@ public sealed class BrowserBridgeServer : IDisposable
     private readonly object _sessionLock = new();
     private readonly object _controlEnqueueLock = new();
     private readonly ConditionalWeakTable<WebSocket, SerializedSocketSender> _socketSenders = new();
+    private readonly ConcurrentDictionary<WebSocket, byte> _clientSockets = new();
+    private readonly ConcurrentDictionary<int, Task> _clientTasks = new();
+    private int _nextClientTaskId;
     private int _controlSequence;
 
-    private sealed record BridgeClientState(string Channel, string SessionId);
+    private sealed record BridgeClientState(
+        string Channel,
+        string SessionId,
+        int Generation,
+        int LogicalWidth,
+        int LogicalHeight);
 
     /// <summary>
     /// 将同一 WebSocket 的所有发送串成一条任务链，调用顺序即发送顺序。
     /// </summary>
     private sealed class SerializedSocketSender
     {
-        private readonly object _lock = new();
-        private Task _tail = Task.CompletedTask;
+        private const int MaxPendingSends = 1024;
+        private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(2);
 
-        public Task Enqueue(Func<Task> send)
+        private readonly object _lock = new();
+        private readonly CancellationToken _sessionToken;
+        private Task _tail = Task.CompletedTask;
+        private int _pendingCount;
+
+        public SerializedSocketSender(CancellationToken sessionToken)
+        {
+            _sessionToken = sessionToken;
+        }
+
+        public Task Enqueue(Func<CancellationToken, Task> send)
         {
             lock (_lock)
             {
+                if (_sessionToken.IsCancellationRequested || _pendingCount >= MaxPendingSends)
+                {
+                    return Task.CompletedTask;
+                }
+
+                _pendingCount++;
                 _tail = _tail.ContinueWith(
-                        _ => send(),
+                        async _ =>
+                        {
+                            try
+                            {
+                                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionToken);
+                                timeoutCts.CancelAfter(SendTimeout);
+                                await send(timeoutCts.Token);
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref _pendingCount);
+                            }
+                        },
                         CancellationToken.None,
                         TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default)
@@ -135,18 +175,27 @@ public sealed class BrowserBridgeServer : IDisposable
             try
             {
                 listener.Start();
+                var systemInfo = TaskContext.Instance().SystemInfo;
+                var generation = unchecked(++_sessionGeneration);
                 _listener = listener;
                 _cts = cts;
                 _sessionToken = cts.Token;
                 _sessionAuthenticationToken = cfg.Token;
                 _sessionTargetFps = cfg.TargetFps;
+                _sessionLogicalWidth = systemInfo.GameScreenSize.Width;
+                _sessionLogicalHeight = systemInfo.GameScreenSize.Height;
                 _hasReceivedFrameInSession = false;
                 WebConsoleHub.Instance.StartSession();
-                _listenTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
+                _listenTask = Task.Run(() => ListenLoopAsync(listener, generation, cts.Token));
                 _logger.LogInformation("► Chromium 桥接插件服务已启动: 监听 {ListenAddress}:{Port}，扩展通道 ws://{ListenAddress}:{Port}/bridge，网页控制台 http://{ListenAddress}:{Port}/console", cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port);
             }
             catch
             {
+                unchecked
+                {
+                    _sessionGeneration++;
+                }
+
                 try
                 {
                     listener.Close();
@@ -168,7 +217,7 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private async Task ListenLoopAsync(HttpListener listener, CancellationToken ct)
+    private async Task ListenLoopAsync(HttpListener listener, int generation, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -216,16 +265,32 @@ public sealed class BrowserBridgeServer : IDisposable
                 try
                 {
                     var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                    var ws = wsCtx.WebSocket;
+                    _socketSenders.GetValue(ws, _ => new SerializedSocketSender(ct));
+                    _clientSockets.TryAdd(ws, 0);
+                    var taskId = Interlocked.Increment(ref _nextClientTaskId);
+                    Task clientTask;
                     if (path.Equals("/console", StringComparison.OrdinalIgnoreCase))
                     {
                         // 网页控制台客户端
-                        _ = Task.Run(() => HandleConsoleClientAsync(wsCtx.WebSocket, ct));
+                        clientTask = Task.Run(() => HandleConsoleClientAsync(ws, generation, ct));
                     }
                     else
                     {
                         // Chrome 扩展桥接（control / frame 通道）
-                        _ = Task.Run(() => HandleClientAsync(wsCtx.WebSocket, ct));
+                        clientTask = Task.Run(() => HandleClientAsync(ws, generation, ct));
                     }
+
+                    _clientTasks[taskId] = clientTask;
+                    _ = clientTask.ContinueWith(
+                        completedTask =>
+                        {
+                            _clientTasks.TryRemove(taskId, out _);
+                            _clientSockets.TryRemove(ws, out _);
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
                 }
                 catch (Exception e)
                 {
@@ -326,9 +391,15 @@ public sealed class BrowserBridgeServer : IDisposable
     /// 处理一个网页控制台 WebSocket 客户端：先补发历史日志，再保持连接并转发实时日志。
     /// 收到关闭或取消令牌触发即视为断开。
     /// </summary>
-    private async Task HandleConsoleClientAsync(WebSocket ws, CancellationToken ct)
+    private async Task HandleConsoleClientAsync(WebSocket ws, int generation, CancellationToken ct)
     {
-        WebConsoleHub.Instance.RegisterClient(ws);
+        if (generation != Volatile.Read(ref _sessionGeneration) || !WebConsoleHub.Instance.RegisterClient(ws))
+        {
+            ws.Abort();
+            ws.Dispose();
+            return;
+        }
+
         await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
         try
         {
@@ -368,12 +439,16 @@ public sealed class BrowserBridgeServer : IDisposable
             }
 
             WebConsoleHub.Instance.UnregisterClient(ws);
-            await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
+            if (generation == Volatile.Read(ref _sessionGeneration))
+            {
+                await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
+            }
+
             ws.Dispose();
         }
     }
 
-    private async Task HandleClientAsync(WebSocket ws, CancellationToken ct)
+    private async Task HandleClientAsync(WebSocket ws, int generation, CancellationToken ct)
     {
         var buffer = new byte[65536];
         using var ms = new MemoryStream();
@@ -411,14 +486,19 @@ public sealed class BrowserBridgeServer : IDisposable
                         return;
                     }
 
-                    OnBinaryFrame(ms.ToArray(), clientState.SessionId);
+                    if (!IsActiveClient(ws, clientState))
+                    {
+                        return;
+                    }
+
+                    OnBinaryFrame(ws, ms.ToArray(), clientState);
                 }
                 else if (result.MessageType == WebSocketMessageType.Text)
                 {
                     var text = Encoding.UTF8.GetString(ms.ToArray());
                     if (clientState == null)
                     {
-                        clientState = await AuthenticateClientAsync(ws, text);
+                        clientState = await AuthenticateClientAsync(ws, text, generation);
                         if (clientState == null)
                         {
                             return;
@@ -426,6 +506,11 @@ public sealed class BrowserBridgeServer : IDisposable
                     }
                     else
                     {
+                        if (!IsActiveClient(ws, clientState))
+                        {
+                            return;
+                        }
+
                         await OnTextMessageAsync(ws, text, clientState, ct);
                     }
                 }
@@ -441,21 +526,24 @@ public sealed class BrowserBridgeServer : IDisposable
         }
         finally
         {
-            lock (_sessionLock)
+            if (generation == Volatile.Read(ref _sessionGeneration))
             {
-                if (ReferenceEquals(_controlSocket, ws))
+                lock (_sessionLock)
                 {
-                    _controlSocket = null;
-                }
+                    if (ReferenceEquals(_controlSocket, ws))
+                    {
+                        _controlSocket = null;
+                    }
 
-                if (ReferenceEquals(_frameSocket, ws))
-                {
-                    _frameSocket = null;
-                }
+                    if (ReferenceEquals(_frameSocket, ws))
+                    {
+                        _frameSocket = null;
+                    }
 
-                if (_controlSocket == null && _frameSocket == null)
-                {
-                    SessionId = null;
+                    if (_controlSocket == null && _frameSocket == null)
+                    {
+                        SessionId = null;
+                    }
                 }
             }
 
@@ -481,8 +569,25 @@ public sealed class BrowserBridgeServer : IDisposable
     /// width(uint16) height(uint16) vpRev(uint32) sidLen(uint16) sid(utf8) payloadLen(uint32) payload
     /// 固定头 34 字节，之后是 sessionId，再之后 4 字节 payloadLength，最后是 payload。
     /// </summary>
-    private void OnBinaryFrame(byte[] data, string authenticatedSessionId)
+    private bool IsActiveClient(WebSocket ws, BridgeClientState clientState)
     {
+        if (clientState.Generation != Volatile.Read(ref _sessionGeneration))
+        {
+            return false;
+        }
+
+        return clientState.Channel == "control"
+            ? ReferenceEquals(_controlSocket, ws)
+            : ReferenceEquals(_frameSocket, ws);
+    }
+
+    private void OnBinaryFrame(WebSocket ws, byte[] data, BridgeClientState clientState)
+    {
+        if (!IsActiveClient(ws, clientState))
+        {
+            return;
+        }
+
         if (data.Length < 34)
         {
             return;
@@ -505,7 +610,7 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         var frameSessionId = Encoding.UTF8.GetString(data, 30, sidLen);
-        if (!string.Equals(frameSessionId, authenticatedSessionId, StringComparison.Ordinal))
+        if (!string.Equals(frameSessionId, clientState.SessionId, StringComparison.Ordinal))
         {
             _logger.LogWarning("桥接帧 sessionId 与已认证会话不一致，丢弃");
             return;
@@ -535,17 +640,22 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         // 统一缩放到配置的逻辑分辨率（默认 1920×1080），保证后续模板识别的坐标系一致。
-        var logicalSize = TaskContext.Instance().SystemInfo.GameScreenSize;
-        if (mat.Width != logicalSize.Width || mat.Height != logicalSize.Height)
+        if (mat.Width != clientState.LogicalWidth || mat.Height != clientState.LogicalHeight)
         {
             var resized = new Mat();
-            Cv2.Resize(mat, resized, new OpenCvSharp.Size(logicalSize.Width, logicalSize.Height));
+            Cv2.Resize(mat, resized, new OpenCvSharp.Size(clientState.LogicalWidth, clientState.LogicalHeight));
             mat.Dispose();
             mat = resized;
         }
 
         lock (_frameLock)
         {
+            if (!IsActiveClient(ws, clientState))
+            {
+                mat.Dispose();
+                return;
+            }
+
             _latestFrame?.Dispose();
             _latestFrame = mat;
             _lastFrameTime = DateTime.Now;
@@ -555,6 +665,11 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private async Task OnTextMessageAsync(WebSocket ws, string text, BridgeClientState clientState, CancellationToken ct)
     {
+        if (!IsActiveClient(ws, clientState))
+        {
+            return;
+        }
+
         JsonDocument doc;
         try
         {
@@ -588,14 +703,22 @@ public sealed class BrowserBridgeServer : IDisposable
                         return;
                     }
 
-                    if (root.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String)
+                    lock (_sessionLock)
                     {
-                        CaptureState = s.GetString()!;
-                    }
+                        if (!IsActiveClient(ws, clientState))
+                        {
+                            return;
+                        }
 
-                    if (root.TryGetProperty("fps", out var f) && f.ValueKind == JsonValueKind.Number)
-                    {
-                        LastFps = f.GetDouble();
+                        if (root.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String)
+                        {
+                            CaptureState = s.GetString()!;
+                        }
+
+                        if (root.TryGetProperty("fps", out var f) && f.ValueKind == JsonValueKind.Number)
+                        {
+                            LastFps = f.GetDouble();
+                        }
                     }
 
                     break;
@@ -622,7 +745,13 @@ public sealed class BrowserBridgeServer : IDisposable
                 case "debugger_detached":
                     _logger.LogWarning("桥接报告 debugger_detached：{Reason}",
                         root.TryGetProperty("reason", out var r) ? r.GetString() : string.Empty);
-                    CaptureState = "DebuggerDetached";
+                    lock (_sessionLock)
+                    {
+                        if (IsActiveClient(ws, clientState))
+                        {
+                            CaptureState = "DebuggerDetached";
+                        }
+                    }
                     break;
                 case "session_error":
                     _logger.LogWarning("桥接报告 session_error：{Error}",
@@ -635,7 +764,7 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private async Task<BridgeClientState?> AuthenticateClientAsync(WebSocket ws, string text)
+    private async Task<BridgeClientState?> AuthenticateClientAsync(WebSocket ws, string text, int generation)
     {
         JsonDocument doc;
         try
@@ -657,81 +786,99 @@ public sealed class BrowserBridgeServer : IDisposable
                 return null;
             }
 
-        var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
-        var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
-        if (channel is not ("control" or "frame") || string.IsNullOrWhiteSpace(sessionId))
-        {
-            await ClosePolicyViolationAsync(ws, "HELLO_INVALID");
-            return null;
-        }
-
-        if (!string.IsNullOrEmpty(_sessionAuthenticationToken))
-        {
-            var tok = root.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : string.Empty;
-            if (tok != _sessionAuthenticationToken)
+            var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+            var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
+            if (channel is not ("control" or "frame") || string.IsNullOrWhiteSpace(sessionId))
             {
-                _logger.LogWarning("桥接握手 Token 无效，拒绝连接");
-                await SendJsonAsync(ws, new Dictionary<string, object?>
+                await ClosePolicyViolationAsync(ws, "HELLO_INVALID");
+                return null;
+            }
+
+            if (generation != Volatile.Read(ref _sessionGeneration))
+            {
+                await ClosePolicyViolationAsync(ws, "SESSION_EXPIRED");
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(_sessionAuthenticationToken))
+            {
+                var tok = root.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : string.Empty;
+                if (tok != _sessionAuthenticationToken)
+                {
+                    _logger.LogWarning("桥接握手 Token 无效，拒绝连接");
+                    await SendJsonAsync(ws, new Dictionary<string, object?>
+                    {
+                        ["type"] = "hello_ack",
+                        ["accepted"] = false,
+                        ["error"] = "TOKEN_INVALID",
+                    });
+                    await ClosePolicyViolationAsync(ws, "TOKEN_INVALID");
+                    return null;
+                }
+            }
+
+            var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0";
+            var clientState = new BridgeClientState(
+                channel,
+                sessionId!,
+                generation,
+                _sessionLogicalWidth,
+                _sessionLogicalHeight);
+            Task helloAckTask;
+            Task startCaptureTask;
+            lock (_sessionLock)
+            {
+                if (generation != _sessionGeneration ||
+                    (!string.IsNullOrEmpty(SessionId) &&
+                     !string.Equals(SessionId, sessionId, StringComparison.Ordinal) &&
+                     (_controlSocket?.State == WebSocketState.Open || _frameSocket?.State == WebSocketState.Open)))
+                {
+                    return null;
+                }
+
+                var existingSocket = channel == "control" ? _controlSocket : _frameSocket;
+                if (existingSocket?.State == WebSocketState.Open && !ReferenceEquals(existingSocket, ws))
+                {
+                    return null;
+                }
+
+                helloAckTask = SendJsonAsync(ws, new Dictionary<string, object?>
                 {
                     ["type"] = "hello_ack",
-                    ["accepted"] = false,
-                    ["error"] = "TOKEN_INVALID",
+                    ["protocolVersion"] = 1,
+                    ["bgiVersion"] = version,
+                    ["accepted"] = true,
+                    ["logicalWidth"] = clientState.LogicalWidth,
+                    ["logicalHeight"] = clientState.LogicalHeight,
+                    ["targetFps"] = _sessionTargetFps,
+                    ["frameCodec"] = "jpeg",
                 });
-                await ClosePolicyViolationAsync(ws, "TOKEN_INVALID");
-                return null;
-            }
-        }
+                startCaptureTask = SendJsonAsync(ws, new Dictionary<string, object?>
+                {
+                    ["type"] = "start_capture",
+                    ["sessionId"] = sessionId,
+                });
 
-        lock (_sessionLock)
-        {
-            if (!string.IsNullOrEmpty(SessionId) &&
-                !string.Equals(SessionId, sessionId, StringComparison.Ordinal) &&
-                (_controlSocket?.State == WebSocketState.Open || _frameSocket?.State == WebSocketState.Open))
+                SessionId = sessionId;
+                if (channel == "control")
+                {
+                    _controlSocket = ws;
+                    _controlSequence = 0;
+                }
+                else
+                {
+                    _frameSocket = ws;
+                }
+            }
+
+            await Task.WhenAll(helloAckTask, startCaptureTask);
+            if (!IsActiveClient(ws, clientState))
             {
                 return null;
             }
 
-            var existingSocket = channel == "control" ? _controlSocket : _frameSocket;
-            if (existingSocket?.State == WebSocketState.Open && !ReferenceEquals(existingSocket, ws))
-            {
-                return null;
-            }
-
-            SessionId = sessionId;
-            if (channel == "control")
-            {
-                _controlSocket = ws;
-                _controlSequence = 0;
-            }
-            else
-            {
-                _frameSocket = ws;
-            }
-        }
-
-        _logger.LogInformation("► 桥接握手成功：channel={Channel}, sessionId={SessionId}", channel, sessionId);
-
-        var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0";
-        await SendJsonAsync(ws, new Dictionary<string, object?>
-        {
-            ["type"] = "hello_ack",
-            ["protocolVersion"] = 1,
-            ["bgiVersion"] = version,
-            ["accepted"] = true,
-            ["logicalWidth"] = TaskContext.Instance().SystemInfo.GameScreenSize.Width,
-            ["logicalHeight"] = TaskContext.Instance().SystemInfo.GameScreenSize.Height,
-            ["targetFps"] = _sessionTargetFps,
-            ["frameCodec"] = "jpeg",
-        });
-
-        // 通知扩展开始捕获（扩展通常已在连接后推送帧，这里仅作显式确认）。
-        await SendJsonAsync(ws, new Dictionary<string, object?>
-        {
-            ["type"] = "start_capture",
-            ["sessionId"] = sessionId,
-        });
-
-        return new BridgeClientState(channel, sessionId!);
+            _logger.LogInformation("► 桥接握手成功：channel={Channel}, sessionId={SessionId}", channel, sessionId);
+            return clientState;
         }
     }
 
@@ -742,12 +889,12 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private Task CloseSocketAsync(WebSocket ws, WebSocketCloseStatus status, string reason)
     {
-        var sender = _socketSenders.GetValue(ws, static _ => new SerializedSocketSender());
-        return sender.Enqueue(async () =>
+        var sender = _socketSenders.GetValue(ws, _ => new SerializedSocketSender(_sessionToken));
+        return sender.Enqueue(async ct =>
         {
             if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
-                await ws.CloseAsync(status, reason, CancellationToken.None);
+                await ws.CloseAsync(status, reason, ct);
             }
         });
     }
@@ -803,11 +950,11 @@ public sealed class BrowserBridgeServer : IDisposable
             return Task.CompletedTask;
         }
 
-        var sender = _socketSenders.GetValue(ws, static _ => new SerializedSocketSender());
-        return sender.Enqueue(() => SendJsonCoreAsync(ws, json));
+        var sender = _socketSenders.GetValue(ws, _ => new SerializedSocketSender(_sessionToken));
+        return sender.Enqueue(ct => SendJsonCoreAsync(ws, json, ct));
     }
 
-    private async Task SendJsonCoreAsync(WebSocket ws, string json)
+    private async Task SendJsonCoreAsync(WebSocket ws, string json, CancellationToken ct)
     {
         try
         {
@@ -817,7 +964,10 @@ public sealed class BrowserBridgeServer : IDisposable
             }
 
             var bytes = Encoding.UTF8.GetBytes(json);
-            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception e)
         {
@@ -852,6 +1002,26 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private void StopCore()
     {
+        unchecked
+        {
+            _sessionGeneration++;
+        }
+
+        var sessionCts = _cts;
+        var listener = _listener;
+        var listenTask = _listenTask;
+        try
+        {
+            listener?.Stop();
+            listenTask?.Wait(500);
+        }
+        catch
+        {
+            // ignore
+        }
+
+        var clientSockets = new List<WebSocket>(_clientSockets.Keys);
+        var clientTasks = new List<Task>(_clientTasks.Values);
         var pendingSends = new List<Task>();
         var releaseTask = TaskContext.Instance().Input?.ReleaseAllAsync();
         if (releaseTask != null)
@@ -866,7 +1036,7 @@ public sealed class BrowserBridgeServer : IDisposable
             {
                 pendingSends.Add(SendControlAsync(new Dictionary<string, object?>
                 {
-                    ["type"] = "shutdown",
+                    ["type"] = "shutdown_session",
                     ["reason"] = "bgi_stop",
                 }));
             }
@@ -895,32 +1065,69 @@ public sealed class BrowserBridgeServer : IDisposable
             // 停止流程不因客户端断开而失败
         }
 
+        try
+        {
+            sessionCts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
         WebConsoleHub.Instance.StopSession();
 
-        // 取消会话令牌，使所有观测该令牌的模块进入关闭状态。
+        foreach (var socket in clientSockets)
+        {
+            try
+            {
+                socket.Abort();
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
         try
         {
-            _cts?.Cancel();
+            listener?.Close();
         }
         catch
         {
             // ignore
         }
 
-        // 关闭 HTTP / WS 监听端口。
+        if (listenTask != null)
+        {
+            clientTasks.Add(listenTask);
+        }
+
         try
         {
-            _listener?.Stop();
-            _listener?.Close();
+            Task.WaitAll(clientTasks.ToArray(), 2_000);
         }
         catch
         {
             // ignore
         }
 
+        foreach (var socket in clientSockets)
+        {
+            try
+            {
+                socket.Dispose();
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
+        _clientSockets.Clear();
+        _clientTasks.Clear();
         _listener = null;
         _listenTask = null;
-        _cts?.Dispose();
+        sessionCts?.Dispose();
         _cts = null;
         _sessionAuthenticationToken = string.Empty;
         _controlSocket = null;

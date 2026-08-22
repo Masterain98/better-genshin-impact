@@ -473,15 +473,16 @@ public partial class HomePageViewModel : ViewModel
         var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
         var host = cfg.ListenAddress == "0.0.0.0" ? "127.0.0.1" : cfg.ListenAddress;
         var tokenQuery = string.IsNullOrEmpty(cfg.Token) ? string.Empty : $"?token={Uri.EscapeDataString(cfg.Token)}";
-        var url = $"http://{host}:{cfg.Port}/console{tokenQuery}";
+        var consoleAddress = $"http://{host}:{cfg.Port}/console";
+        var url = $"{consoleAddress}{tokenQuery}";
         try
         {
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            _logger.LogInformation("已在浏览器打开网页控制台：{Url}", url);
+            _logger.LogInformation("已在浏览器打开网页控制台：{Url}", consoleAddress);
         }
         catch (Exception e)
         {
-            _logger.LogWarning(e, "打开网页控制台失败：{Url}", url);
+            _logger.LogWarning(e, "打开网页控制台失败：{Url}", consoleAddress);
         }
     }
 

@@ -32,9 +32,11 @@ public sealed class WebConsoleHub
 
     public static WebConsoleHub Instance => LazyInstance.Value;
 
-    private readonly ConcurrentDictionary<WebSocket, ConsoleClient> _clients = new();
+    private ConcurrentDictionary<WebSocket, ConsoleClient> _clients = new();
 
     private readonly ConcurrentQueue<WebConsoleLogEntry> _history = new();
+    private readonly object _sessionLock = new();
+    private CancellationTokenSource? _sessionCts;
 
     private const int MaxHistory = 500;
 
@@ -42,15 +44,43 @@ public sealed class WebConsoleHub
 
     private sealed class ConsoleClient
     {
-        private readonly object _lock = new();
-        private Task _tail = Task.CompletedTask;
+        private const int MaxPendingSends = 1024;
+        private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(2);
 
-        public Task Enqueue(Func<Task> send)
+        private readonly object _lock = new();
+        private readonly CancellationToken _sessionToken;
+        private Task _tail = Task.CompletedTask;
+        private int _pendingCount;
+
+        public ConsoleClient(CancellationToken sessionToken)
+        {
+            _sessionToken = sessionToken;
+        }
+
+        public Task Enqueue(Func<CancellationToken, Task> send)
         {
             lock (_lock)
             {
+                if (_sessionToken.IsCancellationRequested || _pendingCount >= MaxPendingSends)
+                {
+                    return Task.CompletedTask;
+                }
+
+                _pendingCount++;
                 _tail = _tail.ContinueWith(
-                        _ => send(),
+                        async _ =>
+                        {
+                            try
+                            {
+                                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionToken);
+                                timeoutCts.CancelAfter(SendTimeout);
+                                await send(timeoutCts.Token);
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref _pendingCount);
+                            }
+                        },
                         CancellationToken.None,
                         TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default)
@@ -90,7 +120,8 @@ public sealed class WebConsoleHub
         }
 
         var json = JsonSerializer.Serialize(new { type = "log", entry });
-        foreach (var ws in _clients.Keys)
+        var clients = _clients;
+        foreach (var ws in clients.Keys)
         {
             _ = TrySendAsync(ws, json);
         }
@@ -124,13 +155,26 @@ public sealed class WebConsoleHub
     public async Task BroadcastAsync(object message)
     {
         var json = JsonSerializer.Serialize(message);
-        foreach (var ws in _clients.Keys)
+        var clients = _clients;
+        foreach (var ws in clients.Keys)
         {
             await TrySendAsync(ws, json);
         }
     }
 
-    public void RegisterClient(WebSocket ws) => _clients[ws] = new ConsoleClient();
+    public bool RegisterClient(WebSocket ws)
+    {
+        lock (_sessionLock)
+        {
+            if (!_enabled || _sessionCts == null)
+            {
+                return false;
+            }
+
+            _clients[ws] = new ConsoleClient(_sessionCts.Token);
+            return true;
+        }
+    }
 
     public void UnregisterClient(WebSocket ws) => _clients.TryRemove(ws, out _);
 
@@ -141,25 +185,62 @@ public sealed class WebConsoleHub
             return Task.CompletedTask;
         }
 
-        return client.Enqueue(async () =>
+        return client.Enqueue(async ct =>
         {
             if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
-                await ws.CloseAsync(status, reason, CancellationToken.None);
+                await ws.CloseAsync(status, reason, ct);
             }
         });
     }
 
     public void StartSession()
     {
-        ClearHistory();
-        _enabled = true;
+        StopSession();
+        lock (_sessionLock)
+        {
+            ClearHistory();
+            _sessionCts = new CancellationTokenSource();
+            _clients = new ConcurrentDictionary<WebSocket, ConsoleClient>();
+            _enabled = true;
+        }
     }
 
     public void StopSession()
     {
-        _enabled = false;
-        ClearHistory();
+        ConcurrentDictionary<WebSocket, ConsoleClient> clients;
+        CancellationTokenSource? sessionCts;
+        lock (_sessionLock)
+        {
+            _enabled = false;
+            clients = _clients;
+            _clients = new ConcurrentDictionary<WebSocket, ConsoleClient>();
+            sessionCts = _sessionCts;
+            _sessionCts = null;
+            ClearHistory();
+        }
+
+        try
+        {
+            sessionCts?.Cancel();
+        }
+        catch
+        {
+        }
+
+        foreach (var ws in clients.Keys)
+        {
+            try
+            {
+                ws.Abort();
+                ws.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        sessionCts?.Dispose();
     }
 
     private void ClearHistory()
@@ -176,17 +257,20 @@ public sealed class WebConsoleHub
             return;
         }
 
-        await client.Enqueue(() => SendCoreAsync(ws, json));
+        await client.Enqueue(ct => SendCoreAsync(ws, json, ct));
     }
 
-    private static async Task SendCoreAsync(WebSocket ws, string json)
+    private static async Task SendCoreAsync(WebSocket ws, string json, CancellationToken ct)
     {
         try
         {
             if (ws.State == WebSocketState.Open)
             {
-                await ws.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, CancellationToken.None);
+                await ws.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, ct);
             }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch
         {

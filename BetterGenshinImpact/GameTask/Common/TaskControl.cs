@@ -292,6 +292,13 @@ public class TaskControl
             throw new Exception("网页云原神画面未就绪：Chrome 扩展尚未连接或游戏页面未激活，无法获取截图。请确认网页云原神扩展已连接本机桥接服务。");
         }
 
+        if (TaskContext.Instance().IsWebCloud &&
+            (ct.IsCancellationRequested || CancellationContext.Instance.IsCancellationRequested ||
+             BrowserBridgeServer.Instance.SessionToken.IsCancellationRequested))
+        {
+            throw new OperationCanceledException("网页云原神截图已取消", ct);
+        }
+
         var captureFrame = gameCapture?.Capture();
         var image = captureFrame?.Frame;
         if (image == null)
@@ -329,6 +336,12 @@ public class TaskControl
     private static bool WaitForWebCloudFrame(CancellationToken ct)
     {
         var server = BrowserBridgeServer.Instance;
+        if (ct.IsCancellationRequested || CancellationContext.Instance.IsCancellationRequested ||
+            server.SessionToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
         if (server.FrameConnected && server.HasFrame)
         {
             return true;
@@ -343,7 +356,7 @@ public class TaskControl
             if (ct.IsCancellationRequested || CancellationContext.Instance.IsCancellationRequested ||
                 server.SessionToken.IsCancellationRequested)
             {
-                return server.FrameConnected && server.HasFrame;
+                return false;
             }
 
             if (server.FrameConnected && server.HasFrame)
