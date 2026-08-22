@@ -81,12 +81,16 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+        // HttpListener 前缀不支持 0.0.0.0 字面量，全部网卡统一映射为 http.sys 通配符 *
+        var bindHost = string.Equals(cfg.ListenAddress, "0.0.0.0", StringComparison.Ordinal)
+            ? "*"
+            : cfg.ListenAddress;
         _cts = new CancellationTokenSource();
         _listener = new HttpListener();
-        _listener.Prefixes.Add($"http://127.0.0.1:{cfg.Port}/");
+        _listener.Prefixes.Add($"http://{bindHost}:{cfg.Port}/");
         _listener.Start();
         _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
-        _logger.LogInformation("► 网页云原神桥接服务已启动: 扩展通道 ws://127.0.0.1:{Port}/bridge，网页控制台 http://127.0.0.1:{Port}/console", cfg.Port);
+        _logger.LogInformation("► Chromium 桥接插件服务已启动: 监听 {ListenAddress}:{Port}，扩展通道 ws://{ListenAddress}:{Port}/bridge，网页控制台 http://{ListenAddress}:{Port}/console", cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port);
     }
 
     private async Task ListenLoopAsync(CancellationToken ct)

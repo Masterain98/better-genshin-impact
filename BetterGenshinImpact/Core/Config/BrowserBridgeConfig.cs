@@ -9,10 +9,18 @@ namespace BetterGenshinImpact.Core.Config;
 public partial class BrowserBridgeConfig : ObservableObject
 {
     /// <summary>
-    /// 本地桥接服务监听端口（仅回环 127.0.0.1）。
+    /// 本地桥接服务监听端口（默认 51888）。
     /// </summary>
     [ObservableProperty]
     private int _port = 51888;
+
+    /// <summary>
+    /// 本地桥接服务监听地址。
+    /// 127.0.0.1 = 仅本机回环；0.0.0.0 = 全部网卡（服务端内部映射为 * 以符合 http.sys 通配规则）；
+    /// 也可填写具体网卡 IPv4 以仅监听该网卡。
+    /// </summary>
+    [ObservableProperty]
+    private string _listenAddress = "127.0.0.1";
 
     /// <summary>
     /// 一次性连接 Token；为空表示不校验。

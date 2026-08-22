@@ -34,6 +34,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
@@ -53,6 +55,19 @@ public partial class HomePageViewModel : ViewModel
     [ObservableProperty] private IEnumerable<EnumItem<CaptureModes>> _modeNames = EnumExtensions.ToEnumItems<CaptureModes>();
 
     [ObservableProperty] private string? _selectedMode = CaptureModes.BitBlt.ToString();
+
+    /// <summary>
+    /// 桥接监听地址候选：本机(127.0.0.1)、全部网卡(0.0.0.0) 以及各活跃网卡的真实 IPv4。
+    /// Display 为可读描述，Value 为实际填入配置的监听地址。
+    /// </summary>
+    [ObservableProperty]
+    private IReadOnlyList<ListenAddressItem> _listenAddressOptions = new List<ListenAddressItem>();
+
+    /// <summary>
+    /// 当前截图模式是否为 Chromium 桥接插件模式，用于决定是否显示桥接监听地址/端口设置。
+    /// </summary>
+    [ObservableProperty]
+    private bool _isBridgeMode;
 
     [ObservableProperty] private bool _taskDispatcherEnabled = false;
 
@@ -116,6 +131,9 @@ public partial class HomePageViewModel : ViewModel
                 .ToArray();
         }
 
+        LoadListenAddressOptions();
+        IsBridgeMode = Config.CaptureMode == CaptureModes.WebCloudGenshin.ToString();
+
         WeakReferenceMessenger.Default.Register<PropertyChangedMessage<object>>(this, (sender, msg) =>
         {
             if (msg.PropertyName == "Close")
@@ -142,6 +160,62 @@ public partial class HomePageViewModel : ViewModel
     private void OpenChildSessionWindow()
     {
         _childSessionService.ShowWindow();
+    }
+
+    /// <summary>
+    /// 桥接监听地址下拉项：Display 为可读描述，Value 为实际写入配置的监听地址。
+    /// </summary>
+    public sealed record ListenAddressItem(string Display, string Value);
+
+    /// <summary>
+    /// 构建监听地址候选：本机(127.0.0.1)、全部网卡(0.0.0.0)，以及本机所有
+    /// 处于活动状态、非回环网卡的 IPv4 地址（显示形如「网卡名 (192.168.1.10)」）。
+    /// </summary>
+    private void LoadListenAddressOptions()
+    {
+        var options = new List<ListenAddressItem>
+        {
+            new("本机 (127.0.0.1)", "127.0.0.1"),
+            new("全部网卡 (0.0.0.0)", "0.0.0.0"),
+        };
+
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var uip in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uip.Address.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        continue;
+                    }
+
+                    // 跳过 169.254.x.x 等 APIPA 链路本地地址，通常不可用
+                    if (IPAddress.IsLoopback(uip.Address) || uip.Address.GetAddressBytes()[0] == 169)
+                    {
+                        continue;
+                    }
+
+                    options.Add(new ListenAddressItem($"{nic.Name} ({uip.Address})", uip.Address.ToString()));
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "枚举本机网卡地址失败，仅保留本机/全部网卡选项");
+        }
+
+        ListenAddressOptions = options;
     }
 
     [RelayCommand]
@@ -183,6 +257,8 @@ public partial class HomePageViewModel : ViewModel
     [RelayCommand]
     private async Task OnCaptureModeDropDownChanged()
     {
+        IsBridgeMode = Config.CaptureMode == CaptureModes.WebCloudGenshin.ToString();
+
         // 启动的情况下重启
         if (TaskDispatcherEnabled)
         {
@@ -257,19 +333,21 @@ public partial class HomePageViewModel : ViewModel
     {
         await DisableGenshinHdrIfNeededAsync();
 
-        // 网页云原神模式无需查找/启动原神窗口，但需监听本地端口与 Chrome 扩展通信，先征询用户同意
+        // Chromium 桥接插件模式无需查找/启动原神窗口，但需监听本地端口与 Chrome 扩展通信，先征询用户同意
         if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
         {
             var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
             var confirmed = await ThemedMessageBox.QuestionAsync(
-                $"网页云原神模式需要在本机监听端口，以便与 Chrome 扩展建立桥接（接收画面 / 下发输入）：\n\n" +
-                $"  桥接地址：http://127.0.0.1:{cfg.Port}\n" +
-                $"  网页控制台：http://127.0.0.1:{cfg.Port}/console\n\n" +
-                "点击「是」将开放该端口并启动；点击「否」取消启动。",
-                "网页云原神模式 - 端口监听确认");
+                $"Chromium 桥接插件模式需要监听端口，以便与 Chrome 扩展建立桥接（接收画面 / 下发输入）：\n\n" +
+                $"  监听地址：{cfg.ListenAddress}\n" +
+                $"  桥接地址：http://{cfg.ListenAddress}:{cfg.Port}\n" +
+                $"  网页控制台：http://{cfg.ListenAddress}:{cfg.Port}/console\n\n" +
+                "点击「是」将开放该端口并启动；点击「否」取消启动。\n" +
+                "（监听全部网卡/具体 IP 时若启动失败，请以管理员身份运行或预先注册 netsh http urlacl）",
+                "Chromium 桥接插件 - 端口监听确认");
             if (confirmed != System.Windows.MessageBoxResult.Yes)
             {
-                _logger.LogInformation("用户取消了网页云原神模式的启动（端口监听未开启）");
+                _logger.LogInformation("用户取消了 Chromium 桥接插件模式的启动（端口监听未开启）");
                 return;
             }
 
