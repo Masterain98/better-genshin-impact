@@ -139,7 +139,7 @@ internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
             var code = VkCodeMapping.CharToCode(c);
             if (code == null)
             {
-                _logger.LogDebug("网页云原神输入：无法映射字符 '{Char}' 到物理键码，已跳过", c);
+                _logger.LogWarning("网页云原神输入：暂不支持字符 '{Char}'，已跳过", c);
                 continue;
             }
 
@@ -186,6 +186,12 @@ internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
 
     private void SendKeyRaw(string? code, string action, int virtualKey = 0)
     {
+        if (string.IsNullOrEmpty(code))
+        {
+            _logger.LogWarning("网页云原神输入：虚拟键 {VirtualKey} 无法映射为有效 physicalCode，已跳过", virtualKey);
+            return;
+        }
+
         var input = TaskContext.Instance().Input;
         if (!TaskContext.Instance().IsWebCloud || input == null)
         {
@@ -193,7 +199,7 @@ internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
             return;
         }
 
-        _ = input.KeyEventAsync(action, code ?? string.Empty, virtualKey);
+        _ = input.KeyEventAsync(action, code, virtualKey);
     }
 }
 
@@ -363,9 +369,9 @@ internal static class VkCodeMapping
 
     public static string? CharToCode(char c)
     {
-        if (char.IsUpper(c)) return "Key" + char.ToUpper(c);
-        if (char.IsLower(c)) return "Key" + char.ToUpper(c);
-        if (char.IsDigit(c)) return "Digit" + c;
+        if (c is >= 'A' and <= 'Z') return "Key" + c;
+        if (c is >= 'a' and <= 'z') return "Key" + char.ToUpperInvariant(c);
+        if (c is >= '0' and <= '9') return "Digit" + c;
         return c switch
         {
             ' ' => "Space",

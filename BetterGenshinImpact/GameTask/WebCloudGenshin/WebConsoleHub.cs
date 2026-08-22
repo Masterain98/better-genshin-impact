@@ -32,13 +32,33 @@ public sealed class WebConsoleHub
 
     public static WebConsoleHub Instance => LazyInstance.Value;
 
-    private readonly ConcurrentDictionary<WebSocket, byte> _clients = new();
+    private readonly ConcurrentDictionary<WebSocket, ConsoleClient> _clients = new();
 
     private readonly ConcurrentQueue<WebConsoleLogEntry> _history = new();
 
     private const int MaxHistory = 500;
 
     private volatile bool _enabled;
+
+    private sealed class ConsoleClient
+    {
+        private readonly object _lock = new();
+        private Task _tail = Task.CompletedTask;
+
+        public Task Enqueue(Func<Task> send)
+        {
+            lock (_lock)
+            {
+                _tail = _tail.ContinueWith(
+                        _ => send(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default)
+                    .Unwrap();
+                return _tail;
+            }
+        }
+    }
 
     public int ClientCount => _clients.Count;
 
@@ -110,9 +130,25 @@ public sealed class WebConsoleHub
         }
     }
 
-    public void RegisterClient(WebSocket ws) => _clients[ws] = 0;
+    public void RegisterClient(WebSocket ws) => _clients[ws] = new ConsoleClient();
 
     public void UnregisterClient(WebSocket ws) => _clients.TryRemove(ws, out _);
+
+    public Task CloseClientAsync(WebSocket ws, WebSocketCloseStatus status, string reason)
+    {
+        if (!_clients.TryGetValue(ws, out var client))
+        {
+            return Task.CompletedTask;
+        }
+
+        return client.Enqueue(async () =>
+        {
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                await ws.CloseAsync(status, reason, CancellationToken.None);
+            }
+        });
+    }
 
     public void StartSession()
     {
@@ -134,6 +170,16 @@ public sealed class WebConsoleHub
     }
 
     private async Task TrySendAsync(WebSocket ws, string json)
+    {
+        if (!_clients.TryGetValue(ws, out var client))
+        {
+            return;
+        }
+
+        await client.Enqueue(() => SendCoreAsync(ws, json));
+    }
+
+    private static async Task SendCoreAsync(WebSocket ws, string json)
     {
         try
         {

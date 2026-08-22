@@ -30,6 +30,12 @@ public class Simulation
 
     public static void ReleaseAllKey()
     {
+        if (TaskContext.Instance().IsWebCloud)
+        {
+            TaskContext.Instance().Input?.ReleaseAllAsync().GetAwaiter().GetResult();
+            return;
+        }
+
         foreach (User32.VK key in Enum.GetValues(typeof(User32.VK)))
         {
             // 检查键是否被按下

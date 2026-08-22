@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -43,8 +44,34 @@ public sealed class BrowserBridgeServer : IDisposable
     private volatile WebSocket? _controlSocket;
     private volatile WebSocket? _frameSocket;
     private readonly object _sessionLock = new();
+    private readonly object _controlEnqueueLock = new();
+    private readonly ConditionalWeakTable<WebSocket, SerializedSocketSender> _socketSenders = new();
+    private int _controlSequence;
 
     private sealed record BridgeClientState(string Channel, string SessionId);
+
+    /// <summary>
+    /// 将同一 WebSocket 的所有发送串成一条任务链，调用顺序即发送顺序。
+    /// </summary>
+    private sealed class SerializedSocketSender
+    {
+        private readonly object _lock = new();
+        private Task _tail = Task.CompletedTask;
+
+        public Task Enqueue(Func<Task> send)
+        {
+            lock (_lock)
+            {
+                _tail = _tail.ContinueWith(
+                        _ => send(),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default)
+                    .Unwrap();
+                return _tail;
+            }
+        }
+    }
 
     public string? SessionId { get; private set; }
 
@@ -262,7 +289,7 @@ public sealed class BrowserBridgeServer : IDisposable
                 var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                    await WebConsoleHub.Instance.CloseClientAsync(ws, WebSocketCloseStatus.NormalClosure, string.Empty);
                     break;
                 }
             }
@@ -277,13 +304,11 @@ public sealed class BrowserBridgeServer : IDisposable
         }
         finally
         {
-            WebConsoleHub.Instance.UnregisterClient(ws);
-            await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
             try
             {
                 if (ws.State != WebSocketState.Closed)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                    await WebConsoleHub.Instance.CloseClientAsync(ws, WebSocketCloseStatus.NormalClosure, string.Empty);
                 }
             }
             catch
@@ -291,6 +316,8 @@ public sealed class BrowserBridgeServer : IDisposable
                 // ignore
             }
 
+            WebConsoleHub.Instance.UnregisterClient(ws);
+            await WebConsoleHub.Instance.BroadcastAsync(new { type = "clients", count = WebConsoleHub.Instance.ClientCount });
             ws.Dispose();
         }
     }
@@ -311,7 +338,7 @@ public sealed class BrowserBridgeServer : IDisposable
                     result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                        await CloseSocketAsync(ws, WebSocketCloseStatus.NormalClosure, string.Empty);
                         return;
                     }
 
@@ -379,7 +406,7 @@ public sealed class BrowserBridgeServer : IDisposable
             {
                 if (ws.State != WebSocketState.Closed)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
+                    await CloseSocketAsync(ws, WebSocketCloseStatus.NormalClosure, string.Empty);
                 }
             }
             catch
@@ -618,6 +645,7 @@ public sealed class BrowserBridgeServer : IDisposable
             if (channel == "control")
             {
                 _controlSocket = ws;
+                _controlSequence = 0;
             }
             else
             {
@@ -651,12 +679,21 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private static async Task ClosePolicyViolationAsync(WebSocket ws, string reason)
+    private Task ClosePolicyViolationAsync(WebSocket ws, string reason)
     {
-        if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+        return CloseSocketAsync(ws, WebSocketCloseStatus.PolicyViolation, reason);
+    }
+
+    private Task CloseSocketAsync(WebSocket ws, WebSocketCloseStatus status, string reason)
+    {
+        var sender = _socketSenders.GetValue(ws, static _ => new SerializedSocketSender());
+        return sender.Enqueue(async () =>
         {
-            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, CancellationToken.None);
-        }
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                await ws.CloseAsync(status, reason, CancellationToken.None);
+            }
+        });
     }
 
     /// <summary>
@@ -674,16 +711,55 @@ public sealed class BrowserBridgeServer : IDisposable
         await SendJsonAsync(ws, message);
     }
 
-    private async Task SendJsonAsync(WebSocket ws, object message)
+    /// <summary>
+    /// 按严格入队顺序为输入消息分配 sequence，避免并发调用时序号与实际上行顺序倒置。
+    /// </summary>
+    public Task SendControlAsync(string type, Dictionary<string, object?> extra)
     {
-        if (ws?.State != WebSocketState.Open)
+        lock (_controlEnqueueLock)
         {
-            return;
-        }
+            var message = new Dictionary<string, object?>
+            {
+                ["type"] = type,
+                ["sessionId"] = SessionId,
+                ["sequence"] = ++_controlSequence,
+            };
 
+            foreach (var (key, value) in extra)
+            {
+                message[key] = value;
+            }
+
+            return SendControlAsync(message);
+        }
+    }
+
+    private Task SendJsonAsync(WebSocket ws, object message)
+    {
+        string json;
         try
         {
-            var json = JsonSerializer.Serialize(message);
+            json = JsonSerializer.Serialize(message);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "桥接消息序列化失败");
+            return Task.CompletedTask;
+        }
+
+        var sender = _socketSenders.GetValue(ws, static _ => new SerializedSocketSender());
+        return sender.Enqueue(() => SendJsonCoreAsync(ws, json));
+    }
+
+    private async Task SendJsonCoreAsync(WebSocket ws, string json)
+    {
+        try
+        {
+            if (ws.State != WebSocketState.Open)
+            {
+                return;
+            }
+
             var bytes = Encoding.UTF8.GetBytes(json);
             await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
         }

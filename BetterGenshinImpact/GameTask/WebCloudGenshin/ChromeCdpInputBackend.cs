@@ -1,7 +1,5 @@
 using BetterGenshinImpact.GameTask.Model.Area;
-using Microsoft.Extensions.Logging;
 using System.Collections.Generic;
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
@@ -13,25 +11,9 @@ namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 /// </summary>
 public sealed class ChromeCdpInputBackend
 {
-    private readonly ILogger<ChromeCdpInputBackend> _logger = App.GetLogger<ChromeCdpInputBackend>();
-
-    private int _sequence;
-
     private Task SendAsync(string type, Dictionary<string, object?> extra)
     {
-        var msg = new Dictionary<string, object?>
-        {
-            ["type"] = type,
-            ["sessionId"] = BrowserBridgeServer.Instance.SessionId,
-            ["sequence"] = Interlocked.Increment(ref _sequence),
-        };
-
-        foreach (var kv in extra)
-        {
-            msg[kv.Key] = kv.Value;
-        }
-
-        return BrowserBridgeServer.Instance.SendControlAsync(msg);
+        return BrowserBridgeServer.Instance.SendControlAsync(type, extra);
     }
 
     /// <summary>键盘事件。physicalCode 如 "KeyW"，virtualKey 为 Windows VK（可为 0）。</summary>
