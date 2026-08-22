@@ -27,6 +27,9 @@ namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 /// </summary>
 public sealed class BrowserBridgeServer : IDisposable
 {
+    private const int MaxWebSocketMessageBytes = 20 * 1024 * 1024;
+    private const int MaxFramePayloadBytes = 16 * 1024 * 1024;
+
     private static readonly Lazy<BrowserBridgeServer> LazyInstance = new(() => new BrowserBridgeServer());
 
     public static BrowserBridgeServer Instance => LazyInstance.Value;
@@ -36,6 +39,11 @@ public sealed class BrowserBridgeServer : IDisposable
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _listenTask;
+    private readonly object _lifecycleLock = new();
+    private CancellationToken _sessionToken = new(true);
+    private string _sessionAuthenticationToken = string.Empty;
+    private int _sessionTargetFps = 30;
+    private volatile bool _hasReceivedFrameInSession;
 
     private readonly object _frameLock = new();
     private Mat? _latestFrame;
@@ -85,6 +93,8 @@ public sealed class BrowserBridgeServer : IDisposable
 
     public bool IsRunning => _listener?.IsListening == true;
 
+    public bool HasReceivedFrameInSession => _hasReceivedFrameInSession;
+
     public bool HasFrame
     {
         get
@@ -107,33 +117,65 @@ public sealed class BrowserBridgeServer : IDisposable
     /// </summary>
     public void EnsureStarted()
     {
-        if (_listener != null)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (_listener?.IsListening == true)
+            {
+                return;
+            }
 
-        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
-        // HttpListener 前缀不支持 0.0.0.0 字面量，全部网卡统一映射为 http.sys 通配符 *
-        var bindHost = string.Equals(cfg.ListenAddress, "0.0.0.0", StringComparison.Ordinal)
-            ? "*"
-            : cfg.ListenAddress;
-        _cts = new CancellationTokenSource();
-        _listener = new HttpListener();
-        _listener.Prefixes.Add($"http://{bindHost}:{cfg.Port}/");
-        _listener.Start();
-        WebConsoleHub.Instance.StartSession();
-        _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
-        _logger.LogInformation("► Chromium 桥接插件服务已启动: 监听 {ListenAddress}:{Port}，扩展通道 ws://{ListenAddress}:{Port}/bridge，网页控制台 http://{ListenAddress}:{Port}/console", cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port);
+            var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+            // HttpListener 前缀不支持 0.0.0.0 字面量，全部网卡统一映射为 http.sys 通配符 *
+            var bindHost = string.Equals(cfg.ListenAddress, "0.0.0.0", StringComparison.Ordinal)
+                ? "*"
+                : cfg.ListenAddress;
+            var cts = new CancellationTokenSource();
+            var listener = new HttpListener();
+            listener.Prefixes.Add($"http://{bindHost}:{cfg.Port}/");
+            try
+            {
+                listener.Start();
+                _listener = listener;
+                _cts = cts;
+                _sessionToken = cts.Token;
+                _sessionAuthenticationToken = cfg.Token;
+                _sessionTargetFps = cfg.TargetFps;
+                _hasReceivedFrameInSession = false;
+                WebConsoleHub.Instance.StartSession();
+                _listenTask = Task.Run(() => ListenLoopAsync(listener, cts.Token));
+                _logger.LogInformation("► Chromium 桥接插件服务已启动: 监听 {ListenAddress}:{Port}，扩展通道 ws://{ListenAddress}:{Port}/bridge，网页控制台 http://{ListenAddress}:{Port}/console", cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port);
+            }
+            catch
+            {
+                try
+                {
+                    listener.Close();
+                    cts.Cancel();
+                }
+                catch
+                {
+                    // ignore
+                }
+
+                cts.Dispose();
+                _listener = null;
+                _cts = null;
+                _listenTask = null;
+                _sessionToken = new CancellationToken(true);
+                WebConsoleHub.Instance.StopSession();
+                throw;
+            }
+        }
     }
 
-    private async Task ListenLoopAsync(CancellationToken ct)
+    private async Task ListenLoopAsync(HttpListener listener, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
             try
             {
-                ctx = await _listener!.GetContextAsync();
+                ctx = await listener.GetContextAsync();
             }
             catch (Exception) when (ct.IsCancellationRequested)
             {
@@ -142,6 +184,20 @@ public sealed class BrowserBridgeServer : IDisposable
             catch (Exception e)
             {
                 _logger.LogWarning(e, "桥接监听异常");
+                if (!listener.IsListening)
+                {
+                    break;
+                }
+
+                try
+                {
+                    await Task.Delay(200, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
                 continue;
             }
 
@@ -198,11 +254,10 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private static bool IsConsoleAuthorized(HttpListenerRequest request)
+    private bool IsConsoleAuthorized(HttpListenerRequest request)
     {
-        var configuredToken = TaskContext.Instance().Config.BrowserBridgeConfig.Token;
-        return string.IsNullOrEmpty(configuredToken) ||
-               string.Equals(request.QueryString["token"], configuredToken, StringComparison.Ordinal);
+        return string.IsNullOrEmpty(_sessionAuthenticationToken) ||
+               string.Equals(request.QueryString["token"], _sessionAuthenticationToken, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -342,6 +397,12 @@ public sealed class BrowserBridgeServer : IDisposable
                         return;
                     }
 
+                    if (ms.Length + result.Count > MaxWebSocketMessageBytes)
+                    {
+                        await CloseSocketAsync(ws, WebSocketCloseStatus.MessageTooBig, "MESSAGE_TOO_BIG");
+                        return;
+                    }
+
                     ms.Write(buffer, 0, result.Count);
                 }
                 while (!result.EndOfMessage);
@@ -441,7 +502,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
         int payloadLen = BitConverter.ToInt32(data, 30 + sidLen); // 小端
         int payloadStart = headerAndSid;
-        if (payloadStart + payloadLen > data.Length)
+        if (payloadLen <= 0 || payloadLen > MaxFramePayloadBytes || payloadLen > data.Length - payloadStart)
         {
             _logger.LogWarning("桥接帧长度异常，丢弃（data={Data}, payload={Payload}）", data.Length, payloadLen);
             return;
@@ -492,6 +553,7 @@ public sealed class BrowserBridgeServer : IDisposable
             _latestFrame?.Dispose();
             _latestFrame = mat;
             _lastFrameTime = DateTime.Now;
+            _hasReceivedFrameInSession = true;
         }
     }
 
@@ -601,18 +663,16 @@ public sealed class BrowserBridgeServer : IDisposable
 
         var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
         var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
-        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
-
         if (channel is not ("control" or "frame") || string.IsNullOrWhiteSpace(sessionId))
         {
             await ClosePolicyViolationAsync(ws, "HELLO_INVALID");
             return null;
         }
 
-        if (!string.IsNullOrEmpty(cfg.Token))
+        if (!string.IsNullOrEmpty(_sessionAuthenticationToken))
         {
             var tok = root.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : string.Empty;
-            if (tok != cfg.Token)
+            if (tok != _sessionAuthenticationToken)
             {
                 _logger.LogWarning("桥接握手 Token 无效，拒绝连接");
                 await SendJsonAsync(ws, new Dictionary<string, object?>
@@ -664,7 +724,7 @@ public sealed class BrowserBridgeServer : IDisposable
             ["accepted"] = true,
             ["logicalWidth"] = TaskContext.Instance().SystemInfo.GameScreenSize.Width,
             ["logicalHeight"] = TaskContext.Instance().SystemInfo.GameScreenSize.Height,
-            ["targetFps"] = cfg.TargetFps,
+            ["targetFps"] = _sessionTargetFps,
             ["frameCodec"] = "jpeg",
         });
 
@@ -784,20 +844,35 @@ public sealed class BrowserBridgeServer : IDisposable
     /// 当前桥接会话的取消令牌。各模块可观测此令牌以获知「网页云原神会话已结束 / 进入关闭状态」。
     /// 仅在 <see cref="EnsureStarted"/> 之后有效；停止后变为已取消状态。
     /// </summary>
-    public CancellationToken SessionToken => _cts?.Token ?? CancellationToken.None;
+    public CancellationToken SessionToken => _sessionToken;
 
     public void Stop()
     {
+        lock (_lifecycleLock)
+        {
+            StopCore();
+        }
+    }
+
+    private void StopCore()
+    {
+        var pendingSends = new List<Task>();
+        var releaseTask = TaskContext.Instance().Input?.ReleaseAllAsync();
+        if (releaseTask != null)
+        {
+            pendingSends.Add(releaseTask);
+        }
+
         // 通知 Chrome 扩展进入关闭状态（停止推送画面 / 释放资源）。
         try
         {
             if (_controlSocket?.State == WebSocketState.Open)
             {
-                _ = SendControlAsync(new Dictionary<string, object?>
+                pendingSends.Add(SendControlAsync(new Dictionary<string, object?>
                 {
                     ["type"] = "shutdown",
                     ["reason"] = "bgi_stop",
-                });
+                }));
             }
         }
         catch
@@ -808,11 +883,20 @@ public sealed class BrowserBridgeServer : IDisposable
         // 通知网页控制台客户端服务即将停止。
         try
         {
-            _ = WebConsoleHub.Instance.BroadcastAsync(new { type = "server_shutdown" });
+            pendingSends.Add(WebConsoleHub.Instance.BroadcastAsync(new { type = "server_shutdown" }));
         }
         catch
         {
             // ignore
+        }
+
+        try
+        {
+            Task.WaitAll(pendingSends.ToArray(), 500);
+        }
+        catch
+        {
+            // 停止流程不因客户端断开而失败
         }
 
         WebConsoleHub.Instance.StopSession();
@@ -839,9 +923,16 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         _listener = null;
+        _listenTask = null;
+        _cts?.Dispose();
         _cts = null;
+        _sessionAuthenticationToken = string.Empty;
         _controlSocket = null;
         _frameSocket = null;
+        SessionId = null;
+        CaptureState = "Disconnected";
+        LastFps = null;
+        _hasReceivedFrameInSession = false;
         lock (_frameLock)
         {
             _latestFrame?.Dispose();

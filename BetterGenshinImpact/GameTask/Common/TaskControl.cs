@@ -277,12 +277,18 @@ public class TaskControl
         }
     }
 
-    public static Mat CaptureGameImage(IGameCapture? gameCapture)
+    public static Mat CaptureGameImage(IGameCapture? gameCapture, CancellationToken ct = default)
     {
         // 网页云原神：扩展尚未连接 / 尚未推送画面时，画面帧为空属正常等待状态。
         // 先阻塞等待有效帧就绪（受取消令牌与超时约束），避免下游等待主界面 / 执行任务时误报“截图失败”。
-        if (TaskContext.Instance().IsWebCloud && !WaitForWebCloudFrame())
+        if (TaskContext.Instance().IsWebCloud && !WaitForWebCloudFrame(ct))
         {
+            if (ct.IsCancellationRequested || CancellationContext.Instance.IsCancellationRequested ||
+                BrowserBridgeServer.Instance.SessionToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("网页云原神截图等待已取消", ct);
+            }
+
             throw new Exception("网页云原神画面未就绪：Chrome 扩展尚未连接或游戏页面未激活，无法获取截图。请确认网页云原神扩展已连接本机桥接服务。");
         }
 
@@ -320,7 +326,7 @@ public class TaskControl
     /// 任何启动入口（首页启动、脚本组运行、调度器等）都能统一兼容。
     /// </summary>
     /// <returns>是否在超时前拿到有效帧</returns>
-    private static bool WaitForWebCloudFrame()
+    private static bool WaitForWebCloudFrame(CancellationToken ct)
     {
         var server = BrowserBridgeServer.Instance;
         if (server.FrameConnected && server.HasFrame)
@@ -328,13 +334,14 @@ public class TaskControl
             return true;
         }
 
-        const int timeoutMs = 30_000;
+        var timeoutMs = server.HasReceivedFrameInSession ? 2_000 : 30_000;
         const int intervalMs = 200;
         var waited = 0;
         var logged = false;
         while (waited < timeoutMs / intervalMs)
         {
-            if (CancellationContext.Instance.IsCancellationRequested)
+            if (ct.IsCancellationRequested || CancellationContext.Instance.IsCancellationRequested ||
+                server.SessionToken.IsCancellationRequested)
             {
                 return server.FrameConnected && server.HasFrame;
             }
@@ -350,7 +357,15 @@ public class TaskControl
                 Logger.LogInformation("等待 Chrome 扩展连接并推送画面帧（网页云原神桥接尚未就绪）…");
             }
 
-            Thread.Sleep(intervalMs);
+            if (ct.CanBeCanceled && ct.WaitHandle.WaitOne(intervalMs))
+            {
+                return false;
+            }
+
+            if (!ct.CanBeCanceled)
+            {
+                Thread.Sleep(intervalMs);
+            }
             waited++;
         }
 

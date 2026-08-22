@@ -579,6 +579,11 @@ namespace BetterGenshinImpact.GameTask
 
         public void TakeScreenshot()
         {
+            _ = Task.Run(TakeScreenshotCore);
+        }
+
+        private void TakeScreenshotCore()
+        {
             try
             {
                 var path = Global.Absolute($@"log\screenshot\");
