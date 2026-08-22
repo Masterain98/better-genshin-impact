@@ -7,7 +7,7 @@ namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 /// <summary>
 /// 网页云原神输入后端。
 /// 通过 BrowserBridgeServer 向 Chrome 扩展下发键鼠输入指令；
-/// 坐标使用 BetterGI 逻辑空间（1920×1080），由扩展端按视口换算为 CDP 输入坐标。
+/// 坐标使用 BetterGI 当前会话逻辑空间，由扩展端按视口换算为 CDP 输入坐标。
 /// </summary>
 public sealed class ChromeCdpInputBackend
 {
@@ -28,7 +28,7 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>绝对点击。x/y 为 BetterGI 逻辑坐标（1920×1080）。</summary>
+    /// <summary>绝对点击。x/y 为 BetterGI 当前会话逻辑坐标。</summary>
     public Task MouseClickAsync(double x, double y, string button = "left", int holdMs = 50, int clickCount = 1)
     {
         return SendAsync("mouse_click", new Dictionary<string, object?>

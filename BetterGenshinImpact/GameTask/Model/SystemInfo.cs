@@ -86,7 +86,15 @@ namespace BetterGenshinImpact.GameTask.Model
             ScaleTo1080PRatio = width / 1920d; // 1080P 为标准
 
             CaptureAreaRect = new RECT(0, 0, width, height);
-            ScaleMax1080PCaptureRect = new Rect(0, 0, width, height);
+            if (width > 1920)
+            {
+                var scale = width / 1920d;
+                ScaleMax1080PCaptureRect = new Rect(0, 0, 1920, (int)(height / scale));
+            }
+            else
+            {
+                ScaleMax1080PCaptureRect = new Rect(0, 0, width, height);
+            }
         }
 
         public SystemInfo(IntPtr hWnd)

@@ -16,7 +16,7 @@ namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 /// 而无需逐个修改各任务脚本。
 ///
 /// 坐标约定：BetterGI 内部鼠标坐标为 0..65535 归一化空间（与 Windows SendInput 绝对坐标一致），
-/// 此处换算为 1920×1080 逻辑空间后下发，由扩展端按视口换算为 CDP 坐标。
+/// 此处换算为本次会话配置的逻辑空间后下发，由扩展端按视口换算为 CDP 坐标。
 /// </summary>
 public sealed class ChromeCdpInputSimulator : IInputSimulator
 {
@@ -36,6 +36,8 @@ public sealed class ChromeCdpInputSimulator : IInputSimulator
     public IMouseSimulator Mouse => _mouse;
 
     public IInputDeviceStateAdaptor InputDeviceState => new WindowsInputDeviceStateAdaptor();
+
+    public void Reset() => _mouse.Reset();
 }
 
 internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
@@ -230,10 +232,18 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 
     public IMouseSimulator MoveMouseTo(double absoluteX, double absoluteY)
     {
-        _lastX = absoluteX / 65535d * 1920d;
-        _lastY = absoluteY / 65535d * 1080d;
+        var gameScreenSize = TaskContext.Instance().SystemInfo.GameScreenSize;
+        _lastX = absoluteX / 65535d * gameScreenSize.Width;
+        _lastY = absoluteY / 65535d * gameScreenSize.Height;
         Input?.MouseMoveAbsoluteAsync(_lastX, _lastY);
         return this;
+    }
+
+    public void Reset()
+    {
+        var gameScreenSize = TaskContext.Instance().SystemInfo.GameScreenSize;
+        _lastX = gameScreenSize.Width / 2d;
+        _lastY = gameScreenSize.Height / 2d;
     }
 
     public IMouseSimulator MoveMouseToPositionOnVirtualDesktop(double absoluteX, double absoluteY)

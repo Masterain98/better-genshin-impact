@@ -11,7 +11,7 @@ namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 /// <see cref="ChromeCdpInputBackend"/>（经桥接下发到 Chrome 扩展）。
 /// 网页云原神没有真实窗口，PostMessage 无意义，因此这些“后台”输入与“前台”输入一样都走 CDP。
 ///
-/// 坐标约定：与 <see cref="ChromeCdpInputSimulator"/> 一致，按 1920×1080 逻辑空间下发。
+/// 坐标约定：与 <see cref="ChromeCdpInputSimulator"/> 一致，按当前会话逻辑空间下发。
 /// </summary>
 public sealed class ChromeCdpPostMessageSimulator : PostMessageSimulator
 {
@@ -149,6 +149,15 @@ public sealed class ChromeCdpPostMessageSimulator : PostMessageSimulator
         _ = input.KeyEventAsync(action, VkCodeMapping.VkToPhysicalCode(vk), (int)vk);
     }
 
-    private static double ClampX(int x) => x < 0 ? 0 : (x > 1920 ? 1920 : x);
-    private static double ClampY(int y) => y < 0 ? 0 : (y > 1080 ? 1080 : y);
+    private static double ClampX(int x)
+    {
+        var max = TaskContext.Instance().SystemInfo.GameScreenSize.Width;
+        return x < 0 ? 0 : (x > max ? max : x);
+    }
+
+    private static double ClampY(int y)
+    {
+        var max = TaskContext.Instance().SystemInfo.GameScreenSize.Height;
+        return y < 0 ? 0 : (y > max ? max : y);
+    }
 }

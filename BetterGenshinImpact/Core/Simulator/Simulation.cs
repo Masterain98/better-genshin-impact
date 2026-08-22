@@ -25,7 +25,10 @@ public class Simulation
 
     public static PostMessageSimulator PostMessage(IntPtr hWnd)
     {
-        return new PostMessageSimulator(hWnd);
+        var context = TaskContext.Instance();
+        return context.IsWebCloud
+            ? context.PostMessageSimulator
+            : new PostMessageSimulator(hWnd);
     }
 
     public static void ReleaseAllKey()

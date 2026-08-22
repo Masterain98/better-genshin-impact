@@ -478,11 +478,11 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         // 统一缩放到配置的逻辑分辨率（默认 1920×1080），保证后续模板识别的坐标系一致。
-        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
-        if (mat.Width != cfg.LogicalWidth || mat.Height != cfg.LogicalHeight)
+        var logicalSize = TaskContext.Instance().SystemInfo.GameScreenSize;
+        if (mat.Width != logicalSize.Width || mat.Height != logicalSize.Height)
         {
             var resized = new Mat();
-            Cv2.Resize(mat, resized, new OpenCvSharp.Size(cfg.LogicalWidth, cfg.LogicalHeight));
+            Cv2.Resize(mat, resized, new OpenCvSharp.Size(logicalSize.Width, logicalSize.Height));
             mat.Dispose();
             mat = resized;
         }
@@ -662,8 +662,8 @@ public sealed class BrowserBridgeServer : IDisposable
             ["protocolVersion"] = 1,
             ["bgiVersion"] = version,
             ["accepted"] = true,
-            ["logicalWidth"] = cfg.LogicalWidth,
-            ["logicalHeight"] = cfg.LogicalHeight,
+            ["logicalWidth"] = TaskContext.Instance().SystemInfo.GameScreenSize.Width,
+            ["logicalHeight"] = TaskContext.Instance().SystemInfo.GameScreenSize.Height,
             ["targetFps"] = cfg.TargetFps,
             ["frameCodec"] = "jpeg",
         });

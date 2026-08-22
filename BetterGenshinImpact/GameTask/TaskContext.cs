@@ -37,6 +37,9 @@ namespace BetterGenshinImpact.GameTask
 
         public void Init(IntPtr hWnd)
         {
+            // TaskContext 是进程级单例，必须先清理网页会话状态，再创建依赖当前模式的输入实现。
+            TargetType = GameTargetType.LocalGenshin;
+            Input = null;
             GameHandle = hWnd;
             PostMessageSimulator = Simulation.PostMessage(GameHandle);
             SystemInfo = new SystemInfo(hWnd);
@@ -58,6 +61,7 @@ namespace BetterGenshinImpact.GameTask
             DpiScale = DpiHelper.ScaleY;
             TargetType = GameTargetType.WebCloudGenshin;
             Input = new ChromeCdpInputBackend();
+            ChromeCdpInputSimulator.Instance.Reset();
             IsInitialized = true;
         }
 

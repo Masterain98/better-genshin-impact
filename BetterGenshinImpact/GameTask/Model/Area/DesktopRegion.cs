@@ -73,7 +73,7 @@ public class DesktopRegion : Region
     /// </summary>
     public static void DesktopRegionClick(double cx, double cy)
     {
-        // 网页云原神模式：cx/cy 已由调用方按逻辑分辨率给出（ScaleTo1080PRatio==1）
+        // 网页云原神模式：cx/cy 已由调用方按当前会话逻辑分辨率给出。
         if (RouteWebClick(cx, cy))
         {
             return;
@@ -118,8 +118,8 @@ public class DesktopRegion : Region
             return false;
         }
 
-        var scale = TaskContext.Instance().SystemInfo.ScaleTo1080PRatio;
-        _ = input.MouseClickAsync(captureX * scale, captureY * scale);
+        // 网页帧已由服务端缩放到本次会话的逻辑分辨率，捕获坐标就是桥接逻辑坐标。
+        _ = input.MouseClickAsync(captureX, captureY);
         return true;
     }
 
@@ -131,8 +131,7 @@ public class DesktopRegion : Region
             return false;
         }
 
-        var scale = TaskContext.Instance().SystemInfo.ScaleTo1080PRatio;
-        _ = input.MouseMoveAbsoluteAsync(captureX * scale, captureY * scale);
+        _ = input.MouseMoveAbsoluteAsync(captureX, captureY);
         return true;
     }
 
