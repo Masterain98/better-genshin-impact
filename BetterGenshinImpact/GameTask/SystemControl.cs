@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Vanara.PInvoke;
@@ -16,6 +17,10 @@ public class SystemControl
 {
     private const string ChildSessionGenshinStartArgs =
         "-popupwindow -screen-width 1920 -screen-height 1080";
+
+    private static readonly Regex ChildSessionOverriddenArgumentRegex = new(
+        @"(?<!\S)(?:-popupwindow|-screen-(?:width|height)(?:\s*=\s*(?:""[^""]*""|\S+)|\s+(?:""[^""]*""|(?!-)\S+))?)(?=\s|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public static nint FindGenshinImpactHandle()
     {
@@ -33,13 +38,9 @@ public class SystemControl
 
         var cfg = TaskContext.Instance().Config.GenshinStartConfig;
         var workdir = Path.GetDirectoryName(path) ?? "";
-        var arg = cfg.GenshinStartArgs.Trim();
-        if (CommandLineOptions.Instance.InstanceType == BetterGiInstanceType.ChildSession)
-        {
-            arg = string.IsNullOrEmpty(arg)
-                ? ChildSessionGenshinStartArgs
-                : $"{arg} {ChildSessionGenshinStartArgs}";
-        }
+        var arg = BuildGenshinStartArguments(
+            cfg.GenshinStartArgs,
+            InstanceBootstrap.Current.Context.InstanceType == BetterGiInstanceType.ChildSession);
 
         if (cfg.StartGameWithCmd)
         {
@@ -77,6 +78,20 @@ public class SystemControl
         }
 
         return FindGenshinImpactHandle();
+    }
+
+    internal static string BuildGenshinStartArguments(string? configuredArguments, bool isChildSession)
+    {
+        var arguments = configuredArguments?.Trim() ?? string.Empty;
+        if (!isChildSession)
+        {
+            return arguments;
+        }
+
+        arguments = ChildSessionOverriddenArgumentRegex.Replace(arguments, string.Empty).Trim();
+        return string.IsNullOrEmpty(arguments)
+            ? ChildSessionGenshinStartArgs
+            : $"{arguments} {ChildSessionGenshinStartArgs}";
     }
 
     public static bool IsGenshinImpactActiveByProcess()
@@ -265,15 +280,32 @@ public class SystemControl
         string exePath = Process.GetCurrentProcess().MainModule.FileName;
 
         // 构建参数字符串
-        string arguments = string.Join(" ", [..newArgs,"--no-single"]);
+        var restartArgs = new List<string>(newArgs);
+        var instanceType = InstanceBootstrap.Current.Context.InstanceType;
+        if (instanceType == BetterGiInstanceType.ChildSession)
+        {
+            restartArgs.Add(CommandLineOptions.InstanceArgument);
+            restartArgs.Add("childSession");
+        }
+        else if (instanceType == BetterGiInstanceType.WebView)
+        {
+            restartArgs.Add(CommandLineOptions.InstanceArgument);
+            restartArgs.Add("webview");
+        }
+        restartArgs.Add(CommandLineOptions.RestartFromProcessIdArgument);
+        restartArgs.Add(Environment.ProcessId.ToString());
 
         // 启动新进程
-        Process.Start(new ProcessStartInfo
+        var startInfo = new ProcessStartInfo
         {
             FileName = exePath,
-            Arguments = arguments,
             UseShellExecute = false
-        });
+        };
+        foreach (var argument in restartArgs)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+        Process.Start(startInfo);
 
         // 关闭当前程序
         Environment.Exit(0);

@@ -1,4 +1,4 @@
-﻿using BetterGenshinImpact.Core.Recognition;
+using BetterGenshinImpact.Core.Recognition;
 using BetterGenshinImpact.Core.Recognition.OCR;
 using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.GameTask.Common;
@@ -22,6 +22,7 @@ public class ImageRegion : Region
 {
     private Mat? _cacheGreyMat;
     private Image<Rgb24>? _cacheImage;
+    private bool _disposed;
 
     public Mat SrcMat { get; }
 
@@ -124,104 +125,99 @@ public class ImageRegion : Region
 
         if (RecognitionTypes.TemplateMatch.Equals(ro.RecognitionType))
         {
-            Mat roi;
-            Mat? template;
-            Rect effectiveRegionOfInterest;
-            double referenceScale;
-            if (ro.Use3Channels)
-            {
-                template = ro.TemplateImageMat;
-                roi = SrcMat;
-                Cv2.CvtColor(roi, roi, ColorConversionCodes.BGRA2BGR);
-            }
-            else
-            {
-                if (ro.UseBinaryMatch)
-                {
-                    roi = new Mat();
-                    Cv2.Threshold(CacheGreyMat, roi, ro.BinaryThreshold, 255, ThresholdTypes.Binary);
-                }
-                else
-                {
-                    roi = CacheGreyMat;
-                }
-                
-                template = ro.TemplateImageGreyMat;
-            }
+            var template = ro.Use3Channels ? ro.TemplateImageMat : ro.TemplateImageGreyMat;
 
             if (template == null)
             {
                 throw new Exception($"[TemplateMatch]识别对象{ro.Name}的模板图片不能为null");
             }
 
-            if (!ImageRegionReferenceSearchHelper.TryGetReferenceSearchRegion(this, ro, out effectiveRegionOfInterest, out referenceScale))
-            {
-                failAction?.Invoke();
-                return new Region();
-            }
-
-            // 参考搜索会根据输入截图尺寸同步缩放模板和 mask，普通搜索则直接复用原始 Mat。
-            var effectiveTemplate = ImageRegionReferenceSearchHelper.GetEffectiveTemplate(ro, template, referenceScale, out var shouldDisposeTemplate);
-            var effectiveMask = ImageRegionReferenceSearchHelper.GetEffectiveMask(ro.MaskMat, effectiveTemplate, out var shouldDisposeMask);
+            Mat? ownedRoi = null;
+            Mat? ownedRoiView = null;
             try
             {
-                if (effectiveRegionOfInterest != default)
-                {
-                    // TODO roi 是可以加缓存的
-                    if (!(0 <= effectiveRegionOfInterest.X && 0 <= effectiveRegionOfInterest.Width &&
-                          effectiveRegionOfInterest.X + effectiveRegionOfInterest.Width <= roi.Cols
-                          && 0 <= effectiveRegionOfInterest.Y && 0 <= effectiveRegionOfInterest.Height &&
-                          effectiveRegionOfInterest.Y + effectiveRegionOfInterest.Height <= roi.Rows))
-                    {
-                        TaskControl.Logger.LogError("在图像{W1}x{H1}中查找模板,名称：{Name},ROI位置{X2}x{Y2},区域{H2}x{W2},边界溢出！",
-                            roi.Width, roi.Height, ro.Name, effectiveRegionOfInterest.X, effectiveRegionOfInterest.Y,
-                            effectiveRegionOfInterest.Width, effectiveRegionOfInterest.Height);
-                    }
+                var roi = GetTemplateMatchSource(ro, out ownedRoi);
 
-                    roi = new Mat(roi, effectiveRegionOfInterest);
-                }
-
-                if (roi.Width < effectiveTemplate.Width || roi.Height < effectiveTemplate.Height)
+                if (!ImageRegionReferenceSearchHelper.TryGetReferenceSearchRegion(this, ro, out var effectiveRegionOfInterest, out var effectiveReferenceBoundingBoxSize))
                 {
                     failAction?.Invoke();
                     return new Region();
                 }
 
-                var p = MatchTemplateHelper.MatchTemplate(roi, effectiveTemplate, ro.TemplateMatchMode, effectiveMask, ro.Threshold);
-                if (p != new Point())
+                // 参考搜索会根据输入截图尺寸同步缩放模板和 mask，普通搜索则直接复用原始 Mat。
+                var effectiveTemplate = ImageRegionReferenceSearchHelper.GetEffectiveTemplate(ro, template, effectiveReferenceBoundingBoxSize, out var shouldDisposeTemplate);
+                Mat? effectiveMask = null;
+                var shouldDisposeMask = false;
+                try
                 {
-                    var newRa = Derive(p.X + effectiveRegionOfInterest.X, p.Y + effectiveRegionOfInterest.Y, effectiveTemplate.Width,
-                        effectiveTemplate.Height);
-                    if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                    effectiveMask = ImageRegionReferenceSearchHelper.GetEffectiveMask(ro.MaskMat, effectiveTemplate, out shouldDisposeMask);
+
+                    if (effectiveRegionOfInterest != default)
                     {
-                        newRa.DrawSelf(ro.Name, ro.DrawOnWindowPen);
+                        // TODO roi 是可以加缓存的
+                        if (!(0 <= effectiveRegionOfInterest.X && 0 <= effectiveRegionOfInterest.Width &&
+                              effectiveRegionOfInterest.X + effectiveRegionOfInterest.Width <= roi.Cols
+                              && 0 <= effectiveRegionOfInterest.Y && 0 <= effectiveRegionOfInterest.Height &&
+                              effectiveRegionOfInterest.Y + effectiveRegionOfInterest.Height <= roi.Rows))
+                        {
+                            TaskControl.Logger.LogError("在图像{W1}x{H1}中查找模板,名称：{Name},ROI位置{X2}x{Y2},区域{H2}x{W2},边界溢出！",
+                                roi.Width, roi.Height, ro.Name, effectiveRegionOfInterest.X, effectiveRegionOfInterest.Y,
+                                effectiveRegionOfInterest.Width, effectiveRegionOfInterest.Height);
+                        }
+
+                        ownedRoiView = new Mat(roi, effectiveRegionOfInterest);
+                        roi = ownedRoiView;
                     }
 
-                    successAction?.Invoke(newRa);
-                    return newRa;
+                    if (roi.Width < effectiveTemplate.Width || roi.Height < effectiveTemplate.Height)
+                    {
+                        failAction?.Invoke();
+                        return new Region();
+                    }
+
+                    var match = MatchTemplateHelper.FindBestMatch(roi, effectiveTemplate, ro.TemplateMatchMode, effectiveMask, ro.Threshold);
+                    if (match is { } bestMatch)
+                    {
+                        var newRa = Derive(bestMatch.Location.X + effectiveRegionOfInterest.X,
+                            bestMatch.Location.Y + effectiveRegionOfInterest.Y, effectiveTemplate.Width,
+                            effectiveTemplate.Height);
+                        newRa.MatchScore = bestMatch.Score;
+                        if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                        {
+                            newRa.DrawSelf(ro.Name, ro.DrawOnWindowPen);
+                        }
+
+                        successAction?.Invoke(newRa);
+                        return newRa;
+                    }
+                    else
+                    {
+                        if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                        {
+                            drawContent.RemoveRect(ro.Name);
+                        }
+
+                        failAction?.Invoke();
+                        return new Region();
+                    }
                 }
-                else
+                finally
                 {
-                    if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                    if (shouldDisposeMask)
                     {
-                        drawContent.RemoveRect(ro.Name);
+                        effectiveMask?.Dispose();
                     }
 
-                    failAction?.Invoke();
-                    return new Region();
+                    if (shouldDisposeTemplate)
+                    {
+                        effectiveTemplate.Dispose();
+                    }
                 }
             }
             finally
             {
-                if (shouldDisposeMask)
-                {
-                    effectiveMask?.Dispose();
-                }
-
-                if (shouldDisposeTemplate)
-                {
-                    effectiveTemplate.Dispose();
-                }
+                ownedRoiView?.Dispose();
+                ownedRoi?.Dispose();
             }
         }
         else if (RecognitionTypes.OcrMatch.Equals(ro.RecognitionType))
@@ -237,22 +233,14 @@ public class ImageRegion : Region
                 return new Region();
             }
 
-            var roi = SrcMat;
-            if (effectiveRegionOfInterest != default)
-            {
-                roi = new Mat(SrcMat, effectiveRegionOfInterest);
-            }
+            using var ownedRoi = effectiveRegionOfInterest != default
+                ? new Mat(SrcMat, effectiveRegionOfInterest)
+                : null;
+            var roi = ownedRoi ?? SrcMat;
 
             var result = OcrFactory.Paddle.OcrResult(roi);
             var text = StringUtils.RemoveAllSpace(result.Text);
-            // 替换可能出错的文本
-            foreach (var entry in ro.ReplaceDictionary)
-            {
-                foreach (var replaceStr in entry.Value)
-                {
-                    text = text.Replace(replaceStr, entry.Key);
-                }
-            }
+            text = ApplyTextReplacements(text, ro.ReplaceDictionary);
 
             int successContainCount = 0, successRegexCount = 0;
             bool successOneContain = false;
@@ -321,16 +309,16 @@ public class ImageRegion : Region
                 return new Region();
             }
 
-            Mat roi;
-            if (RecognitionTypes.ColorRangeAndOcr.Equals(ro.RecognitionType))
+            using var ownedRoi = effectiveRegionOfInterest != default
+                ? new Mat(SrcMat, effectiveRegionOfInterest)
+                : null;
+            var roi = ownedRoi ?? SrcMat;
+            using var colorRoi = RecognitionTypes.ColorRangeAndOcr.Equals(ro.RecognitionType)
+                ? roi.Clone()
+                : null;
+            if (colorRoi != null)
             {
-                roi = SrcMat;
-                if (effectiveRegionOfInterest != default)
-                {
-                    roi = new Mat(SrcMat, effectiveRegionOfInterest);
-                }
-
-                roi = roi.Clone();
+                roi = colorRoi;
                 if (ro.ColorConversionCode != ColorConversionCodes.BGRA2BGR)
                 {
                     Cv2.CvtColor(roi, roi, ro.ColorConversionCode);
@@ -338,17 +326,9 @@ public class ImageRegion : Region
 
                 Cv2.InRange(roi, ro.LowerColor, ro.UpperColor, roi);
             }
-            else
-            {
-                roi = SrcMat;
-                if (effectiveRegionOfInterest != default)
-                {
-                    roi = new Mat(SrcMat, effectiveRegionOfInterest);
-                }
-            }
-
             var result = OcrFactory.Paddle.OcrResult(roi);
             var text = StringUtils.RemoveAllSpace(result.Text);
+            text = ApplyTextReplacements(text, ro.ReplaceDictionary);
 
             if (!string.IsNullOrEmpty(text))
             {
@@ -414,86 +394,97 @@ public class ImageRegion : Region
 
         if (RecognitionTypes.TemplateMatch.Equals(ro.RecognitionType))
         {
-            Mat roi;
-            Mat? template;
-            Rect effectiveRegionOfInterest;
-            double referenceScale;
-            if (ro.Use3Channels)
-            {
-                template = ro.TemplateImageMat;
-                roi = SrcMat;
-                Cv2.CvtColor(roi, roi, ColorConversionCodes.BGRA2BGR);
-            }
-            else
-            {
-                template = ro.TemplateImageGreyMat;
-                roi = CacheGreyMat;
-            }
+            var template = ro.Use3Channels ? ro.TemplateImageMat : ro.TemplateImageGreyMat;
 
             if (template == null)
             {
                 throw new Exception($"[TemplateMatch]识别对象{ro.Name}的模板图片不能为null");
             }
 
-            if (!ImageRegionReferenceSearchHelper.TryGetReferenceSearchRegion(this, ro, out effectiveRegionOfInterest, out referenceScale))
-            {
-                failAction?.Invoke();
-                return [];
-            }
-
-            // 参考搜索会根据输入截图尺寸同步缩放模板和 mask，普通搜索则直接复用原始 Mat。
-            var effectiveTemplate = ImageRegionReferenceSearchHelper.GetEffectiveTemplate(ro, template, referenceScale, out var shouldDisposeTemplate);
-            var effectiveMask = ImageRegionReferenceSearchHelper.GetEffectiveMask(ro.MaskMat, effectiveTemplate, out var shouldDisposeMask);
+            Mat? ownedRoi = null;
+            Mat? ownedRoiView = null;
             try
             {
-                if (effectiveRegionOfInterest != default)
-                {
-                    roi = new Mat(roi, effectiveRegionOfInterest);
-                }
+                var roi = GetTemplateMatchSource(ro, out ownedRoi);
 
-                if (roi.Width < effectiveTemplate.Width || roi.Height < effectiveTemplate.Height)
+                if (!ImageRegionReferenceSearchHelper.TryGetReferenceSearchRegion(this, ro, out var effectiveRegionOfInterest, out var effectiveReferenceBoundingBoxSize))
                 {
                     failAction?.Invoke();
                     return [];
                 }
 
-                var rectList =
-                    MatchTemplateHelper.MatchOnePicForOnePic(roi, effectiveTemplate, ro.TemplateMatchMode, effectiveMask, ro.Threshold);
-                if (rectList.Count > 0)
+                // 参考搜索会根据输入截图尺寸同步缩放模板和 mask，普通搜索则直接复用原始 Mat。
+                var effectiveTemplate = ImageRegionReferenceSearchHelper.GetEffectiveTemplate(ro, template, effectiveReferenceBoundingBoxSize, out var shouldDisposeTemplate);
+                Mat? effectiveMask = null;
+                var shouldDisposeMask = false;
+                try
                 {
-                    var resRaList = rectList.Select(r => this.Derive(r + effectiveRegionOfInterest.Location)).ToList();
+                    effectiveMask = ImageRegionReferenceSearchHelper.GetEffectiveMask(ro.MaskMat, effectiveTemplate, out shouldDisposeMask);
 
-                    if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                    if (effectiveRegionOfInterest != default)
                     {
-                        VisionContext.Instance().DrawContent.PutOrRemoveRectList(ro.Name,
-                            resRaList.Select(ra => ra.SelfToRectDrawable(ro.Name)).ToList());
+                        ownedRoiView = new Mat(roi, effectiveRegionOfInterest);
+                        roi = ownedRoiView;
                     }
 
-                    successAction?.Invoke(resRaList);
-                    return resRaList;
+                    if (roi.Width < effectiveTemplate.Width || roi.Height < effectiveTemplate.Height)
+                    {
+                        failAction?.Invoke();
+                        return [];
+                    }
+
+                    var matches = MatchTemplateHelper.FindMatches(roi, effectiveTemplate, ro.TemplateMatchMode,
+                        effectiveMask, ro.Threshold, ro.MaxMatchCount);
+                    if (matches.Count > 0)
+                    {
+                        var resRaList = matches.Select(match =>
+                        {
+                            var region = Derive(new Rect(
+                                match.Location.X + effectiveRegionOfInterest.X,
+                                match.Location.Y + effectiveRegionOfInterest.Y,
+                                effectiveTemplate.Width,
+                                effectiveTemplate.Height));
+                            region.MatchScore = match.Score;
+                            return region;
+                        }).ToList();
+
+                        if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                        {
+                            VisionContext.Instance().DrawContent.PutOrRemoveRectList(ro.Name,
+                                resRaList.Select(ra => ra.SelfToRectDrawable(ro.Name)).ToList());
+                        }
+
+                        successAction?.Invoke(resRaList);
+                        return resRaList;
+                    }
+                    else
+                    {
+                        if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                        {
+                            VisionContext.Instance().DrawContent.RemoveRect(ro.Name);
+                        }
+
+                        failAction?.Invoke();
+                        return [];
+                    }
                 }
-                else
+                finally
                 {
-                    if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
+                    if (shouldDisposeMask)
                     {
-                        VisionContext.Instance().DrawContent.RemoveRect(ro.Name);
+                        effectiveMask?.Dispose();
                     }
 
-                    failAction?.Invoke();
-                    return [];
+                    if (shouldDisposeTemplate)
+                    {
+                        effectiveTemplate.Dispose();
+                    }
                 }
             }
             finally
             {
-                if (shouldDisposeMask)
-                {
-                    effectiveMask?.Dispose();
-                }
-
-                if (shouldDisposeTemplate)
-                {
-                    effectiveTemplate.Dispose();
-                }
+                ownedRoiView?.Dispose();
+                ownedRoi?.Dispose();
             }
         }
         else if (RecognitionTypes.Ocr.Equals(ro.RecognitionType))
@@ -504,35 +495,33 @@ public class ImageRegion : Region
                 return [];
             }
 
-            var roi = SrcMat;
-            if (effectiveRegionOfInterest != default)
-            {
-                roi = new Mat(SrcMat, effectiveRegionOfInterest);
-            }
+            using var ownedRoi = effectiveRegionOfInterest != default
+                ? new Mat(SrcMat, effectiveRegionOfInterest)
+                : null;
+            var roi = ownedRoi ?? SrcMat;
 
             var result = OcrFactory.Paddle.OcrResult(roi);
-
-            if (result.Regions.Length > 0)
+            var resRaList = new List<Region>();
+            foreach (var ocrRegion in result.Regions)
             {
-                var resRaList = result.Regions.Select(r =>
+                // PaddleOCR 的旋转文本框在取外接矩形时可能略微超出输入图像，必须先按 OCR 输入范围裁剪。
+                var rect = ocrRegion.Rect.BoundingRect().ClampTo(roi);
+                if (rect.Width <= 0 || rect.Height <= 0)
                 {
-                    var newRa = this.Derive(r.Rect.BoundingRect() + effectiveRegionOfInterest.Location);
-                    newRa.Text = r.Text;
-                    foreach (var entry in ro.ReplaceDictionary)
-                    {
-                        foreach (var replaceStr in entry.Value)
-                        {
-                            newRa.Text = newRa.Text.Replace(replaceStr, entry.Key);
-                        }
-                    }
-                    return newRa;
-                }).ToList();
+                    continue;
+                }
+
+                var newRa = Derive(rect + effectiveRegionOfInterest.Location);
+                newRa.Text = ApplyTextReplacements(ocrRegion.Text, ro.ReplaceDictionary);
+                resRaList.Add(newRa);
+            }
+
+            if (resRaList.Count > 0)
+            {
                 if (ro.DrawOnWindow && !string.IsNullOrEmpty(ro.Name))
                 {
                     // 画出OCR识别到的区域
-                    var drawList = result.Regions.Select(item =>
-                        this.ToRectDrawable(item.Rect.BoundingRect() + effectiveRegionOfInterest.Location, ro.Name,
-                            ro.DrawOnWindowPen)).ToList();
+                    var drawList = resRaList.Select(item => item.SelfToRectDrawable(ro.Name, ro.DrawOnWindowPen)).ToList();
                     VisionContext.Instance().DrawContent.PutOrRemoveRectList(ro.Name, drawList);
                 }
 
@@ -556,10 +545,50 @@ public class ImageRegion : Region
         }
     }
 
-    public new void Dispose()
+    private Mat GetTemplateMatchSource(RecognitionObject ro, out Mat? ownedSource)
     {
+        ownedSource = null;
+        if (ro.Use3Channels)
+        {
+            ownedSource = new Mat();
+            Cv2.CvtColor(SrcMat, ownedSource, ColorConversionCodes.BGRA2BGR);
+            return ownedSource;
+        }
+
+        if (ro.UseBinaryMatch)
+        {
+            ownedSource = new Mat();
+            Cv2.Threshold(CacheGreyMat, ownedSource, ro.BinaryThreshold, 255, ThresholdTypes.Binary);
+            return ownedSource;
+        }
+
+        return CacheGreyMat;
+    }
+
+    internal static string ApplyTextReplacements(string text, IReadOnlyDictionary<string, string[]> replacements)
+    {
+        foreach (var entry in replacements)
+        {
+            foreach (var replaceText in entry.Value)
+            {
+                text = text.Replace(replaceText, entry.Key);
+            }
+        }
+
+        return text;
+    }
+
+    public override void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _cacheImage?.Dispose();
         _cacheGreyMat?.Dispose();
         SrcMat.Dispose();
+        base.Dispose();
     }
 }

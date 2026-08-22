@@ -211,6 +211,11 @@ public partial class AllConfig : ObservableObject
     public RecordConfig RecordConfig { get; set; } = new();
 
     /// <summary>
+    /// 原琴演奏配置
+    /// </summary>
+    public MusicConfig MusicConfig { get; set; } = new();
+
+    /// <summary>
     /// 脚本配置
     /// </summary>
     public ScriptConfig ScriptConfig { get; set; } = new();
@@ -261,6 +266,11 @@ public partial class AllConfig : ObservableObject
     /// </summary>
     public BrowserBridgeConfig BrowserBridgeConfig { get; set; } = new();
 
+    /// <summary>
+    /// 桌面分身配置
+    /// </summary>
+    public ChildSessionConfig ChildSessionConfig { get; set; } = new();
+
     [JsonIgnore]
     public Action? OnAnyChangedAction { get; set; }
 
@@ -292,11 +302,13 @@ public partial class AllConfig : ObservableObject
         MapMaskConfig.PropertyChanged += OnAnyPropertyChanged;
         AutoMusicGameConfig.PropertyChanged += OnAnyPropertyChanged;
         TpConfig.PropertyChanged += OnAnyPropertyChanged;
+        MusicConfig.PropertyChanged += OnAnyPropertyChanged;
         ScriptConfig.PropertyChanged += OnAnyPropertyChanged;
         PathingConditionConfig.PropertyChanged += OnAnyPropertyChanged;
         DevConfig.PropertyChanged += OnAnyPropertyChanged;
         HardwareAccelerationConfig.PropertyChanged += OnAnyPropertyChanged;
         BrowserBridgeConfig.PropertyChanged += OnAnyPropertyChanged;
+        ChildSessionConfig.PropertyChanged += OnAnyPropertyChanged;
         SkillCdConfig.PropertyChanged += OnAnyPropertyChanged;
     }
 

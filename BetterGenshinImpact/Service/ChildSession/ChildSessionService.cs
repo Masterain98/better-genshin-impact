@@ -7,9 +7,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.View.Windows;
 using BetterGenshinImpact.Service.Instance;
+using BetterGenshinImpact.Service.Interface;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using DrawingRectangle = System.Drawing.Rectangle;
 using DrawingSize = System.Drawing.Size;
 
@@ -18,19 +21,39 @@ namespace BetterGenshinImpact.Service.ChildSession;
 public sealed class ChildSessionService : IDisposable
 {
     private static readonly DrawingSize DefaultDesktopSize = new(1920, 1080);
+    private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(60);
+    private const int InitialConnectionRetryCount = 3;
+    private const int RdpSettingsReconnectRetryCount = 2;
+    private const int ErrorTimeout = 1460;
 
     private readonly IServiceProvider _serviceProvider;
     private readonly InstanceService _instanceService;
+    private readonly ChildSessionConfig _config;
+    private readonly ILogger<ChildSessionService> _logger;
     private readonly DispatcherTimer _statusTimer;
     private readonly SemaphoreSlim _launchSemaphore = new(1, 1);
+    private readonly CancellationTokenSource _disposeCancellationTokenSource = new();
 
     private ChildSessionWindow? _desktopWindow;
     private bool _autoLaunchBetterGiPending;
+    private TaskCompletionSource<bool>? _connectionAttemptCompletionSource;
+    private ChildSessionConnectionFailedEventArgs? _lastConnectionFailure;
+    private int _initialConnectionRetriesRemaining;
+    private bool _connectionRetryInProgress;
+    private RdpSettingChange _pendingRdpSettingChanges;
+    private int _rdpSettingsReconnectRetriesRemaining;
+    private bool _rdpSettingsReconnectRetryInProgress;
     private bool _statusTickInProgress;
     private bool _disposed;
     private string? _lastOperationMessage;
 
     public event EventHandler? StateChanged;
+
+    public event EventHandler<ChildSessionConnectionFailedEventArgs>? ConnectionFailed;
+
+    public event EventHandler? SystemShortcutsReconnectCompleted;
+
+    public event EventHandler? AudioReconnectCompleted;
 
     public string StatusText { get; private set; } = "桌面分身尚未启动";
 
@@ -40,12 +63,45 @@ public sealed class ChildSessionService : IDisposable
 
     public uint? ChildSessionId { get; private set; }
 
+    public bool SendSystemShortcutsToRemote { get; private set; } = true;
+
+    public bool IsGameMouseModeEnabled => _instanceService.IsGameMouseModeEnabled;
+
+    public bool TopmostEnabled => _config.TopmostEnabled;
+
+    public bool SmartSizingEnabled => _config.SmartSizingEnabled;
+
+    public bool KeepAspectRatio => _config.KeepAspectRatio;
+
+    public bool AudioMuted => _config.AudioMuted;
+
+    public bool IsRdpWrapperEnabled()
+    {
+        return ChildSessionNativeMethods.IsRdpWrapperEnabled();
+    }
+
+    public bool HasActiveChildSession()
+    {
+        if (!_instanceService.Context.IsRoot)
+        {
+            return false;
+        }
+
+        RefreshState();
+        return ChildSessionId is not null;
+    }
+
     public ChildSessionService(
         IServiceProvider serviceProvider,
-        InstanceService instanceService)
+        InstanceService instanceService,
+        IConfigService configService,
+        ILogger<ChildSessionService> logger)
     {
         _serviceProvider = serviceProvider;
         _instanceService = instanceService;
+        _config = configService.Get().ChildSessionConfig;
+        SendSystemShortcutsToRemote = _config.SendSystemShortcutsToRemote;
+        _logger = logger;
         _statusTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromMilliseconds(500)
@@ -55,12 +111,62 @@ public sealed class ChildSessionService : IDisposable
         RefreshState();
     }
 
-    public Task StartAsync()
+    public async Task StartAsync()
     {
         ThrowIfDisposed();
         EnsureChildSessionsEnabled();
-        ConnectCore("正在启动 BetterGI 桌面分身");
-        return Task.CompletedTask;
+        RefreshState();
+
+        if (ConnectedState == 1)
+        {
+            return;
+        }
+
+        var completionSource = _connectionAttemptCompletionSource;
+        if (completionSource is null || completionSource.Task.IsCompleted)
+        {
+            completionSource = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            _connectionAttemptCompletionSource = completionSource;
+            _lastConnectionFailure = null;
+
+            try
+            {
+                ConnectCore("正在启动 BetterGI 桌面分身");
+            }
+            catch
+            {
+                _autoLaunchBetterGiPending = false;
+                _initialConnectionRetriesRemaining = 0;
+                completionSource.TrySetResult(false);
+                _connectionAttemptCompletionSource = null;
+                throw;
+            }
+        }
+
+        try
+        {
+            await completionSource.Task.WaitAsync(
+                ConnectionTimeout,
+                _disposeCancellationTokenSource.Token);
+        }
+        catch (TimeoutException)
+        {
+            if (!completionSource.Task.IsCompleted)
+            {
+                _autoLaunchBetterGiPending = false;
+                _initialConnectionRetriesRemaining = 0;
+                CompleteConnectionFailure(CreateConnectionTimeoutFailure());
+                TryDisconnectRdpHost();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_connectionAttemptCompletionSource, completionSource))
+            {
+                _connectionAttemptCompletionSource = null;
+            }
+        }
     }
 
     public void ShowWindow()
@@ -99,7 +205,68 @@ public sealed class ChildSessionService : IDisposable
     {
         ThrowIfDisposed();
         EnsureDesktopWindow().RdpHost.SetSmartSizing(enabled);
+        _config.SmartSizingEnabled = enabled;
         RefreshState(enabled ? "窗口显示模式已切换为自适应" : "窗口显示模式已切换为 1:1");
+    }
+
+    public void SetKeepAspectRatio(bool enabled)
+    {
+        ThrowIfDisposed();
+        _config.KeepAspectRatio = enabled;
+        RefreshState(enabled ? "桌面分身窗口将保持宽高比" : "桌面分身窗口不再保持宽高比");
+    }
+
+    public void SetTopmost(bool enabled)
+    {
+        ThrowIfDisposed();
+        _config.TopmostEnabled = enabled;
+        RefreshState(enabled ? "桌面分身窗口已置顶" : "桌面分身窗口已取消置顶");
+    }
+
+    public bool SetSendSystemShortcutsToRemote(bool enabled)
+    {
+        ThrowIfDisposed();
+        if (SendSystemShortcutsToRemote == enabled)
+        {
+            return false;
+        }
+
+        SendSystemShortcutsToRemote = enabled;
+        _config.SendSystemShortcutsToRemote = enabled;
+        var window = EnsureDesktopWindow();
+        window.RdpHost.SetSendSystemShortcutsToRemote(enabled);
+        var target = enabled ? "桌面分身" : "本机";
+        return ReconnectForRdpSettingChange(
+            window,
+            RdpSettingChange.SystemShortcuts,
+            $"系统组合键已改为在{target}生效");
+    }
+
+    public bool SetAudioMuted(bool muted)
+    {
+        ThrowIfDisposed();
+        if (AudioMuted == muted)
+        {
+            return false;
+        }
+
+        _config.AudioMuted = muted;
+        var window = EnsureDesktopWindow();
+        window.RdpHost.SetAudioMuted(muted);
+        return ReconnectForRdpSettingChange(
+            window,
+            RdpSettingChange.Audio,
+            muted ? "桌面分身声音已关闭" : "桌面分身声音已开启");
+    }
+
+    public void SetGameMouseModeEnabled(bool enabled)
+    {
+        ThrowIfDisposed();
+        _instanceService.SetGameMouseModeEnabled(enabled);
+        _config.GameMouseModeEnabled = enabled;
+        RefreshState(enabled
+            ? "已切换为游戏鼠标模式"
+            : "已切换为普通鼠标模式");
     }
 
     public Task LaunchBetterGiAsync()
@@ -150,6 +317,10 @@ public sealed class ChildSessionService : IDisposable
     {
         ThrowIfDisposed();
         _autoLaunchBetterGiPending = false;
+        _initialConnectionRetriesRemaining = 0;
+        _pendingRdpSettingChanges = RdpSettingChange.None;
+        _rdpSettingsReconnectRetriesRemaining = 0;
+        _connectionAttemptCompletionSource?.TrySetResult(false);
 
         await _launchSemaphore.WaitAsync();
         try
@@ -218,12 +389,24 @@ public sealed class ChildSessionService : IDisposable
         _disposed = true;
         _statusTimer.Stop();
         _statusTimer.Tick -= OnStatusTimerTick;
+        _disposeCancellationTokenSource.Cancel();
         _autoLaunchBetterGiPending = false;
+        _connectionAttemptCompletionSource?.TrySetCanceled();
+        _connectionAttemptCompletionSource = null;
+        _initialConnectionRetriesRemaining = 0;
+        _pendingRdpSettingChanges = RdpSettingChange.None;
+        _rdpSettingsReconnectRetriesRemaining = 0;
 
         if (_desktopWindow is not null)
         {
+            _desktopWindow.IsVisibleChanged -= OnDesktopWindowVisibilityChanged;
+            _desktopWindow.RdpHost.ConnectionFailed -= OnRdpConnectionFailed;
+            _desktopWindow.RdpHost.LoginCompleted -= OnRdpLoginCompleted;
             TryDisconnectRdpHost();
+        }
 
+        if (_instanceService.Context.IsRoot)
+        {
             try
             {
                 _ = ChildSessionNativeMethods.TerminateChildSession(wait: false);
@@ -232,13 +415,17 @@ public sealed class ChildSessionService : IDisposable
             {
                 // 应用正在退出，Child Session 清理失败不应阻止主程序关闭。
             }
+        }
 
+        if (_desktopWindow is not null)
+        {
             _desktopWindow.AllowClose = true;
             _desktopWindow.Close();
             _desktopWindow = null;
         }
 
         _launchSemaphore.Dispose();
+        _disposeCancellationTokenSource.Dispose();
     }
 
     private void ConnectCore(string operationMessage)
@@ -250,6 +437,9 @@ public sealed class ChildSessionService : IDisposable
         if (window.RdpHost.ConnectedState == 0)
         {
             _autoLaunchBetterGiPending = existingSessionId is null;
+            _initialConnectionRetriesRemaining = _autoLaunchBetterGiPending
+                ? InitialConnectionRetryCount
+                : 0;
             window.RdpHost.ConnectToChildSession(DefaultDesktopSize);
         }
 
@@ -265,6 +455,11 @@ public sealed class ChildSessionService : IDisposable
 
         _desktopWindow = _serviceProvider.GetRequiredService<ChildSessionWindow>();
         _desktopWindow.IsVisibleChanged += OnDesktopWindowVisibilityChanged;
+        _desktopWindow.RdpHost.ConnectionFailed += OnRdpConnectionFailed;
+        _desktopWindow.RdpHost.LoginCompleted += OnRdpLoginCompleted;
+        _desktopWindow.RdpHost.SetSmartSizing(_config.SmartSizingEnabled);
+        _desktopWindow.RdpHost.SetSendSystemShortcutsToRemote(SendSystemShortcutsToRemote);
+        _desktopWindow.RdpHost.SetAudioMuted(AudioMuted);
         return _desktopWindow;
     }
 
@@ -283,7 +478,7 @@ public sealed class ChildSessionService : IDisposable
         window.Activate();
     }
 
-    private async void OnStatusTimerTick(object? sender, EventArgs e)
+    private void OnStatusTimerTick(object? sender, EventArgs e)
     {
         if (_statusTickInProgress || _disposed)
         {
@@ -294,24 +489,10 @@ public sealed class ChildSessionService : IDisposable
         try
         {
             RefreshState();
-            if (!_autoLaunchBetterGiPending || ConnectedState != 1 || ChildSessionId is null)
-            {
-                return;
-            }
-
-            _autoLaunchBetterGiPending = false;
-
-            // RDP 报告连接成功后稍作等待，让新 Child Session 的桌面初始化完成。
-            await Task.Delay(TimeSpan.FromSeconds(1.5));
-            RefreshState();
-            if (ConnectedState == 1 && ChildSessionId is not null)
-            {
-                await LaunchBetterGiCoreAsync(isAutomatic: true);
-            }
         }
         catch (Exception exception) when (IsExpectedChildSessionException(exception))
         {
-            RefreshState($"自动启动 BetterGI 失败：{exception.GetBaseException().Message}");
+            RefreshState(exception.GetBaseException().Message);
         }
         finally
         {
@@ -322,25 +503,15 @@ public sealed class ChildSessionService : IDisposable
     private async Task LaunchBetterGiCoreAsync(bool isAutomatic)
     {
         await _launchSemaphore.WaitAsync();
-        InstanceLaunchInfo? launchInfo = null;
         try
         {
             var childSessionId = GetRequiredChildSessionId();
-            launchInfo = _instanceService.BeginChildLaunch(BetterGiInstanceType.ChildSession);
             RefreshState(isAutomatic
                 ? "桌面分身已加载，正在自动以管理员权限启动 BetterGI"
                 : "正在以管理员权限启动 BetterGI");
-            await ChildSessionProcessLauncher.LaunchBetterGiAsync(childSessionId, launchInfo);
+            await ChildSessionProcessLauncher.LaunchBetterGiAsync(childSessionId);
             RefreshState(
                 $"已在桌面分身（会话 {childSessionId}）中以管理员权限启动 BetterGI");
-        }
-        catch
-        {
-            if (launchInfo is not null)
-            {
-                _instanceService.CancelPendingChildLaunch(launchInfo.InstanceId);
-            }
-            throw;
         }
         finally
         {
@@ -372,6 +543,257 @@ public sealed class ChildSessionService : IDisposable
         RefreshState();
     }
 
+    private void OnRdpConnectionFailed(
+        object? sender,
+        ChildSessionConnectionFailedEventArgs e)
+    {
+        _lastConnectionFailure = e;
+
+        if (_pendingRdpSettingChanges != RdpSettingChange.None)
+        {
+            if (_rdpSettingsReconnectRetryInProgress)
+            {
+                return;
+            }
+
+            if (_rdpSettingsReconnectRetriesRemaining > 0)
+            {
+                RetryRdpSettingsReconnectAsync(e);
+                return;
+            }
+
+            _pendingRdpSettingChanges = RdpSettingChange.None;
+        }
+
+        if (_autoLaunchBetterGiPending
+            && _initialConnectionRetriesRemaining > 0
+            && !_connectionRetryInProgress)
+        {
+            RetryInitialConnectionAsync(e);
+            return;
+        }
+
+        CompleteConnectionFailure(e);
+    }
+
+    // RDP 报告连接成功后稍作等待，让新 Child Session 的桌面初始化完成。
+    // 使用 OnLoginComplete 等待实际登录完成，避免依赖固定时长的延时。
+    private async void OnRdpLoginCompleted(object? sender, EventArgs e)
+    {
+        _lastConnectionFailure = null;
+        _initialConnectionRetriesRemaining = 0;
+        _connectionRetryInProgress = false;
+        _connectionAttemptCompletionSource?.TrySetResult(true);
+
+        var completedSettingChanges = _pendingRdpSettingChanges;
+        if (completedSettingChanges != RdpSettingChange.None)
+        {
+            _pendingRdpSettingChanges = RdpSettingChange.None;
+            _rdpSettingsReconnectRetriesRemaining = 0;
+            _rdpSettingsReconnectRetryInProgress = false;
+            RefreshState("自动重新连接完成，RDP 设置已生效");
+
+            if (completedSettingChanges.HasFlag(RdpSettingChange.SystemShortcuts))
+            {
+                SystemShortcutsReconnectCompleted?.Invoke(this, EventArgs.Empty);
+            }
+
+            if (completedSettingChanges.HasFlag(RdpSettingChange.Audio))
+            {
+                AudioReconnectCompleted?.Invoke(this, EventArgs.Empty);
+            }
+        }
+        else
+        {
+            RefreshState("桌面分身登录初始化完成");
+        }
+
+        if (!_autoLaunchBetterGiPending)
+        {
+            return;
+        }
+
+        _autoLaunchBetterGiPending = false;
+        await Task.Yield();
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            RefreshState();
+            if (ConnectedState == 1 && ChildSessionId is not null)
+            {
+                await LaunchBetterGiCoreAsync(isAutomatic: true);
+            }
+        }
+        catch (Exception exception) when (IsExpectedChildSessionException(exception))
+        {
+            RefreshState($"自动启动 BetterGI 失败：{exception.GetBaseException().Message}");
+        }
+    }
+
+    private async void RetryRdpSettingsReconnectAsync(
+        ChildSessionConnectionFailedEventArgs firstFailure)
+    {
+        _rdpSettingsReconnectRetryInProgress = true;
+        ChildSessionConnectionFailedEventArgs? retryFailure = null;
+        var retryNumber = RdpSettingsReconnectRetryCount
+                          - _rdpSettingsReconnectRetriesRemaining
+                          + 1;
+        _rdpSettingsReconnectRetriesRemaining--;
+        var retryDelay = TimeSpan.FromSeconds(1 << retryNumber);
+
+        _logger.LogWarning(
+            "RDP 设置切换后的自动重连失败，将在 {RetryDelaySeconds} 秒后进行第 {RetryNumber} 次重试。"
+            + "错误：{ErrorMessage}，错误代码：{ErrorCode}，扩展错误代码：{ExtendedErrorCode}",
+            retryDelay.TotalSeconds,
+            retryNumber,
+            firstFailure.Message,
+            firstFailure.ErrorCode,
+            firstFailure.ExtendedErrorCode);
+        RefreshState(
+            $"RDP 自动重连暂未成功，{retryDelay.TotalSeconds:0} 秒后重试"
+            + $"（{retryNumber}/{RdpSettingsReconnectRetryCount}）");
+
+        try
+        {
+            await Task.Delay(retryDelay, _disposeCancellationTokenSource.Token);
+            if (_disposed || _pendingRdpSettingChanges == RdpSettingChange.None)
+            {
+                return;
+            }
+
+            RefreshState(
+                $"正在重试 RDP 自动连接（{retryNumber}/{RdpSettingsReconnectRetryCount}）");
+            _rdpSettingsReconnectRetryInProgress = false;
+            EnsureDesktopWindow().RdpHost.ReconnectToChildSession(DefaultDesktopSize);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
+        catch (Exception exception) when (IsExpectedChildSessionException(exception))
+        {
+            var actualException = exception.GetBaseException();
+            var errorCode = actualException is COMException comException
+                ? comException.ErrorCode
+                : 0;
+            retryFailure = new ChildSessionConnectionFailedEventArgs(
+                $"RDP 自动重新连接失败：{actualException.Message}",
+                errorCode);
+        }
+        finally
+        {
+            _rdpSettingsReconnectRetryInProgress = false;
+        }
+
+        if (retryFailure is not null)
+        {
+            OnRdpConnectionFailed(this, retryFailure);
+        }
+    }
+
+    private async void RetryInitialConnectionAsync(ChildSessionConnectionFailedEventArgs firstFailure)
+    {
+        _connectionRetryInProgress = true;
+        ChildSessionConnectionFailedEventArgs? retryFailure = null;
+        var retryNumber = InitialConnectionRetryCount - _initialConnectionRetriesRemaining + 1;
+        _initialConnectionRetriesRemaining--;
+        var retryDelay = TimeSpan.FromSeconds(1 << (retryNumber - 1));
+
+        _logger.LogWarning(
+            "桌面分身首次初始化连接失败，将在 {RetryDelaySeconds} 秒后进行第 {RetryNumber} 次重试。"
+            + "错误：{ErrorMessage}，错误代码：{ErrorCode}，扩展错误代码：{ExtendedErrorCode}",
+            retryDelay.TotalSeconds,
+            retryNumber,
+            firstFailure.Message,
+            firstFailure.ErrorCode,
+            firstFailure.ExtendedErrorCode);
+        RefreshState(
+            $"桌面分身首次初始化尚未完成，{retryDelay.TotalSeconds:0} 秒后自动重试"
+            + $"（{retryNumber}/{InitialConnectionRetryCount}）");
+
+        try
+        {
+            await Task.Delay(retryDelay, _disposeCancellationTokenSource.Token);
+            if (_disposed || !_autoLaunchBetterGiPending)
+            {
+                return;
+            }
+
+            RefreshState();
+            if (_desktopWindow is null)
+            {
+                return;
+            }
+
+            RefreshState(
+                $"正在重试桌面分身连接（{retryNumber}/{InitialConnectionRetryCount}）");
+            _connectionRetryInProgress = false;
+            // OnLogonError 触发后 ActiveX 可能仍处于连接状态，必须先断开再重连。
+            // 否则这里直接退出会丢失已捕获的真实错误，最终只剩外层连接超时。
+            _desktopWindow.RdpHost.ReconnectToChildSession(DefaultDesktopSize);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
+        catch (Exception exception) when (IsExpectedChildSessionException(exception))
+        {
+            var actualException = exception.GetBaseException();
+            var errorCode = actualException is COMException comException
+                ? comException.ErrorCode
+                : 0;
+            retryFailure = new ChildSessionConnectionFailedEventArgs(
+                $"重试桌面分身连接失败：{actualException.Message}",
+                errorCode);
+        }
+        finally
+        {
+            _connectionRetryInProgress = false;
+        }
+
+        if (retryFailure is not null)
+        {
+            OnRdpConnectionFailed(this, retryFailure);
+        }
+    }
+
+    private void CompleteConnectionFailure(ChildSessionConnectionFailedEventArgs e)
+    {
+        _lastConnectionFailure = e;
+        _autoLaunchBetterGiPending = false;
+        _initialConnectionRetriesRemaining = 0;
+        _connectionAttemptCompletionSource?.TrySetResult(false);
+        _logger.LogError(
+            "桌面分身 RDP 连接失败：{ErrorMessage}，错误代码：{ErrorCode}，扩展错误代码：{ExtendedErrorCode}",
+            e.Message,
+            e.ErrorCode,
+            e.ExtendedErrorCode);
+        RefreshState(e.Message);
+        ConnectionFailed?.Invoke(this, e);
+    }
+
+    private ChildSessionConnectionFailedEventArgs CreateConnectionTimeoutFailure()
+    {
+        var timeoutMessage =
+            $"桌面分身连接及登录初始化未能在 {ConnectionTimeout.TotalSeconds:0} 秒内完成。";
+        var lastDiagnostic =
+            _desktopWindow?.RdpHost.LastConnectionDiagnostic
+            ?? _lastConnectionFailure;
+        if (lastDiagnostic is null)
+        {
+            return new ChildSessionConnectionFailedEventArgs(
+                $"{timeoutMessage}\n\nRDP ActiveX 未报告更具体的失败原因。",
+                ErrorTimeout);
+        }
+
+        return new ChildSessionConnectionFailedEventArgs(
+            $"{timeoutMessage}\n\nRDP ActiveX 最后报告：\n{lastDiagnostic.Message}",
+            lastDiagnostic.ErrorCode,
+            lastDiagnostic.ExtendedErrorCode);
+    }
+
     private void TryDisconnectRdpHost()
     {
         try
@@ -399,5 +821,47 @@ public sealed class ChildSessionService : IDisposable
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    private bool ReconnectForRdpSettingChange(
+        ChildSessionWindow window,
+        RdpSettingChange settingChange,
+        string operationMessage)
+    {
+        RefreshState();
+        if (window.RdpHost.ConnectedState == 0 && ChildSessionId is null)
+        {
+            RefreshState($"{operationMessage}，将在下次 RDP 连接后应用");
+            return false;
+        }
+
+        var previousSettingChanges = _pendingRdpSettingChanges;
+        _pendingRdpSettingChanges |= settingChange;
+        _rdpSettingsReconnectRetriesRemaining = RdpSettingsReconnectRetryCount;
+        try
+        {
+            window.RdpHost.ReconnectToChildSession(DefaultDesktopSize);
+        }
+        catch
+        {
+            _pendingRdpSettingChanges = previousSettingChanges;
+            if (_pendingRdpSettingChanges == RdpSettingChange.None)
+            {
+                _rdpSettingsReconnectRetriesRemaining = 0;
+            }
+
+            throw;
+        }
+
+        RefreshState($"{operationMessage}，正在自动重新连接 RDP");
+        return true;
+    }
+
+    [Flags]
+    private enum RdpSettingChange
+    {
+        None = 0,
+        SystemShortcuts = 1,
+        Audio = 2
     }
 }

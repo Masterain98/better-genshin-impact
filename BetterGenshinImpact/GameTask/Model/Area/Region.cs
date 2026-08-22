@@ -1,4 +1,4 @@
-﻿using BetterGenshinImpact.GameTask.Model.Area.Converter;
+using BetterGenshinImpact.GameTask.Model.Area.Converter;
 using BetterGenshinImpact.View.Drawable;
 using Fischless.WindowsInput;
 using OpenCvSharp;
@@ -51,6 +51,11 @@ public class Region : IDisposable
     /// 存放OCR识别的结果文本
     /// </summary>
     public string Text { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 模板匹配得分，值越大表示匹配程度越高；非模板匹配结果为 null。
+    /// </summary>
+    public double? MatchScore { get; set; }
 
     public Region()
     {
@@ -340,7 +345,7 @@ public class Region : IDisposable
         return !IsEmpty();
     }
 
-    public void Dispose()
+    public virtual void Dispose()
     {
         // 子节点全部释放
         // NextChildren?.ForEach(x => x.Dispose());
