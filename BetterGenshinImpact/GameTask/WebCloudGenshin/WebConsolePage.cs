@@ -104,7 +104,7 @@ public static class WebConsolePage
 
   var ws = null, retry = 0, timer = null;
   function connect() {
-    var url = ((location.protocol === 'https:') ? 'wss://' : 'ws://') + location.host + '/console';
+    var url = ((location.protocol === 'https:') ? 'wss://' : 'ws://') + location.host + '/console' + location.search;
     try { ws = new WebSocket(url); } catch (e) { schedule(); return; }
     ws.onopen = function () { setStatus(true); bannerEl.style.display = 'none'; retry = 0; };
     ws.onmessage = function (ev) {

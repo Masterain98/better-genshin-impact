@@ -42,6 +42,9 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private volatile WebSocket? _controlSocket;
     private volatile WebSocket? _frameSocket;
+    private readonly object _sessionLock = new();
+
+    private sealed record BridgeClientState(string Channel, string SessionId);
 
     public string? SessionId { get; private set; }
 
@@ -52,6 +55,8 @@ public sealed class BrowserBridgeServer : IDisposable
     public bool FrameConnected => _frameSocket?.State == WebSocketState.Open;
 
     public bool ControlConnected => _controlSocket?.State == WebSocketState.Open;
+
+    public bool IsRunning => _listener?.IsListening == true;
 
     public bool HasFrame
     {
@@ -89,6 +94,7 @@ public sealed class BrowserBridgeServer : IDisposable
         _listener = new HttpListener();
         _listener.Prefixes.Add($"http://{bindHost}:{cfg.Port}/");
         _listener.Start();
+        WebConsoleHub.Instance.StartSession();
         _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
         _logger.LogInformation("► Chromium 桥接插件服务已启动: 监听 {ListenAddress}:{Port}，扩展通道 ws://{ListenAddress}:{Port}/bridge，网页控制台 http://{ListenAddress}:{Port}/console", cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port, cfg.ListenAddress, cfg.Port);
     }
@@ -116,6 +122,14 @@ public sealed class BrowserBridgeServer : IDisposable
 
             if (ctx.Request.IsWebSocketRequest)
             {
+                if (!IsAllowedOrigin(ctx.Request) ||
+                    (path.Equals("/console", StringComparison.OrdinalIgnoreCase) && !IsConsoleAuthorized(ctx.Request)))
+                {
+                    ctx.Response.StatusCode = (int)HttpStatusCode.Forbidden;
+                    ctx.Response.Close();
+                    continue;
+                }
+
                 try
                 {
                     var wsCtx = await ctx.AcceptWebSocketAsync(null);
@@ -139,6 +153,13 @@ public sealed class BrowserBridgeServer : IDisposable
             }
             else if (ctx.Request.HttpMethod == "GET" && IsConsolePageRequest(path))
             {
+                if (!IsConsoleAuthorized(ctx.Request))
+                {
+                    ctx.Response.StatusCode = (int)HttpStatusCode.Unauthorized;
+                    ctx.Response.Close();
+                    continue;
+                }
+
                 // 提供网页云控制台页面
                 await ServeConsoleHtmlAsync(ctx, ct);
             }
@@ -148,6 +169,43 @@ public sealed class BrowserBridgeServer : IDisposable
                 ctx.Response.Close();
             }
         }
+    }
+
+    private static bool IsConsoleAuthorized(HttpListenerRequest request)
+    {
+        var configuredToken = TaskContext.Instance().Config.BrowserBridgeConfig.Token;
+        return string.IsNullOrEmpty(configuredToken) ||
+               string.Equals(request.QueryString["token"], configuredToken, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 浏览器会自动携带不可伪造的 Origin。允许扩展页面与桥接控制台同源页面；
+    /// 非浏览器客户端通常不携带 Origin，仍由可选 Token 完成认证。
+    /// </summary>
+    private static bool IsAllowedOrigin(HttpListenerRequest request)
+    {
+        var originValue = request.Headers["Origin"];
+        if (string.IsNullOrWhiteSpace(originValue))
+        {
+            return true;
+        }
+
+        if (!Uri.TryCreate(originValue, UriKind.Absolute, out var origin))
+        {
+            return false;
+        }
+
+        if (origin.Scheme.Equals("chrome-extension", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var requestUrl = request.Url;
+        return requestUrl != null &&
+               (origin.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                origin.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
+               origin.Host.Equals(requestUrl.Host, StringComparison.OrdinalIgnoreCase) &&
+               origin.Port == requestUrl.Port;
     }
 
     private static bool IsConsolePageRequest(string path)
@@ -241,6 +299,7 @@ public sealed class BrowserBridgeServer : IDisposable
     {
         var buffer = new byte[65536];
         using var ms = new MemoryStream();
+        BridgeClientState? clientState = null;
         try
         {
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
@@ -262,11 +321,29 @@ public sealed class BrowserBridgeServer : IDisposable
 
                 if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    OnBinaryFrame(ms.ToArray());
+                    if (clientState is not { Channel: "frame" })
+                    {
+                        await ClosePolicyViolationAsync(ws, "HELLO_REQUIRED");
+                        return;
+                    }
+
+                    OnBinaryFrame(ms.ToArray(), clientState.SessionId);
                 }
                 else if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    await OnTextMessageAsync(ws, Encoding.UTF8.GetString(ms.ToArray()), ct);
+                    var text = Encoding.UTF8.GetString(ms.ToArray());
+                    if (clientState == null)
+                    {
+                        clientState = await AuthenticateClientAsync(ws, text);
+                        if (clientState == null)
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        await OnTextMessageAsync(ws, text, clientState, ct);
+                    }
                 }
             }
         }
@@ -280,14 +357,22 @@ public sealed class BrowserBridgeServer : IDisposable
         }
         finally
         {
-            if (ReferenceEquals(_controlSocket, ws))
+            lock (_sessionLock)
             {
-                _controlSocket = null;
-            }
+                if (ReferenceEquals(_controlSocket, ws))
+                {
+                    _controlSocket = null;
+                }
 
-            if (ReferenceEquals(_frameSocket, ws))
-            {
-                _frameSocket = null;
+                if (ReferenceEquals(_frameSocket, ws))
+                {
+                    _frameSocket = null;
+                }
+
+                if (_controlSocket == null && _frameSocket == null)
+                {
+                    SessionId = null;
+                }
             }
 
             try
@@ -312,7 +397,7 @@ public sealed class BrowserBridgeServer : IDisposable
     /// width(uint16) height(uint16) vpRev(uint32) sidLen(uint16) sid(utf8) payloadLen(uint32) payload
     /// 固定头 34 字节，之后是 sessionId，再之后 4 字节 payloadLength，最后是 payload。
     /// </summary>
-    private void OnBinaryFrame(byte[] data)
+    private void OnBinaryFrame(byte[] data, string authenticatedSessionId)
     {
         if (data.Length < 34)
         {
@@ -332,6 +417,13 @@ public sealed class BrowserBridgeServer : IDisposable
         if (payloadStart + payloadLen > data.Length)
         {
             _logger.LogWarning("桥接帧长度异常，丢弃（data={Data}, payload={Payload}）", data.Length, payloadLen);
+            return;
+        }
+
+        var frameSessionId = Encoding.UTF8.GetString(data, 30, sidLen);
+        if (!string.Equals(frameSessionId, authenticatedSessionId, StringComparison.Ordinal))
+        {
+            _logger.LogWarning("桥接帧 sessionId 与已认证会话不一致，丢弃");
             return;
         }
 
@@ -376,7 +468,7 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private async Task OnTextMessageAsync(WebSocket ws, string text, CancellationToken ct)
+    private async Task OnTextMessageAsync(WebSocket ws, string text, BridgeClientState clientState, CancellationToken ct)
     {
         JsonDocument doc;
         try
@@ -397,12 +489,20 @@ public sealed class BrowserBridgeServer : IDisposable
             }
 
             var type = typeProp.GetString();
+            if (type == "hello")
+            {
+                await ClosePolicyViolationAsync(ws, "HELLO_ALREADY_COMPLETED");
+                return;
+            }
+
             switch (type)
             {
-                case "hello":
-                    await HandleHelloAsync(ws, root);
-                    break;
                 case "capture_status":
+                    if (clientState.Channel != "frame")
+                    {
+                        return;
+                    }
+
                     if (root.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String)
                     {
                         CaptureState = s.GetString()!;
@@ -415,10 +515,19 @@ public sealed class BrowserBridgeServer : IDisposable
 
                     break;
                 case "viewport_changed":
+                    if (clientState.Channel != "control")
+                    {
+                        return;
+                    }
+
                     // 扩展负责坐标转换，这里仅记录用于状态展示。
                     if (root.TryGetProperty("sessionId", out var vpSid) && vpSid.ValueKind == JsonValueKind.String)
                     {
-                        SessionId = vpSid.GetString();
+                        if (!string.Equals(vpSid.GetString(), clientState.SessionId, StringComparison.Ordinal))
+                        {
+                            await ClosePolicyViolationAsync(ws, "SESSION_MISMATCH");
+                            return;
+                        }
                     }
 
                     break;
@@ -441,11 +550,37 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    private async Task HandleHelloAsync(WebSocket ws, JsonElement root)
+    private async Task<BridgeClientState?> AuthenticateClientAsync(WebSocket ws, string text)
     {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(text);
+        }
+        catch (JsonException)
+        {
+            await ClosePolicyViolationAsync(ws, "HELLO_REQUIRED");
+            return null;
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var type) || type.GetString() != "hello")
+            {
+                await ClosePolicyViolationAsync(ws, "HELLO_REQUIRED");
+                return null;
+            }
+
         var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
         var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
         var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+
+        if (channel is not ("control" or "frame") || string.IsNullOrWhiteSpace(sessionId))
+        {
+            await ClosePolicyViolationAsync(ws, "HELLO_INVALID");
+            return null;
+        }
 
         if (!string.IsNullOrEmpty(cfg.Token))
         {
@@ -459,18 +594,35 @@ public sealed class BrowserBridgeServer : IDisposable
                     ["accepted"] = false,
                     ["error"] = "TOKEN_INVALID",
                 });
-                return;
+                await ClosePolicyViolationAsync(ws, "TOKEN_INVALID");
+                return null;
             }
         }
 
-        SessionId = sessionId;
-        if (channel == "control")
+        lock (_sessionLock)
         {
-            _controlSocket = ws;
-        }
-        else if (channel == "frame")
-        {
-            _frameSocket = ws;
+            if (!string.IsNullOrEmpty(SessionId) &&
+                !string.Equals(SessionId, sessionId, StringComparison.Ordinal) &&
+                (_controlSocket?.State == WebSocketState.Open || _frameSocket?.State == WebSocketState.Open))
+            {
+                return null;
+            }
+
+            var existingSocket = channel == "control" ? _controlSocket : _frameSocket;
+            if (existingSocket?.State == WebSocketState.Open && !ReferenceEquals(existingSocket, ws))
+            {
+                return null;
+            }
+
+            SessionId = sessionId;
+            if (channel == "control")
+            {
+                _controlSocket = ws;
+            }
+            else
+            {
+                _frameSocket = ws;
+            }
         }
 
         _logger.LogInformation("► 桥接握手成功：channel={Channel}, sessionId={SessionId}", channel, sessionId);
@@ -494,6 +646,17 @@ public sealed class BrowserBridgeServer : IDisposable
             ["type"] = "start_capture",
             ["sessionId"] = sessionId,
         });
+
+        return new BridgeClientState(channel, sessionId!);
+        }
+    }
+
+    private static async Task ClosePolicyViolationAsync(WebSocket ws, string reason)
+    {
+        if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+        {
+            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, reason, CancellationToken.None);
+        }
     }
 
     /// <summary>
@@ -575,6 +738,8 @@ public sealed class BrowserBridgeServer : IDisposable
         {
             // ignore
         }
+
+        WebConsoleHub.Instance.StopSession();
 
         // 取消会话令牌，使所有观测该令牌的模块进入关闭状态。
         try

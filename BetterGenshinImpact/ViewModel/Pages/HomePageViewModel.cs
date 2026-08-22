@@ -462,7 +462,9 @@ public partial class HomePageViewModel : ViewModel
     private void OpenWebConsole()
     {
         var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
-        var url = $"http://127.0.0.1:{cfg.Port}/console";
+        var host = cfg.ListenAddress == "0.0.0.0" ? "127.0.0.1" : cfg.ListenAddress;
+        var tokenQuery = string.IsNullOrEmpty(cfg.Token) ? string.Empty : $"?token={Uri.EscapeDataString(cfg.Token)}";
+        var url = $"http://{host}:{cfg.Port}/console{tokenQuery}";
         try
         {
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });

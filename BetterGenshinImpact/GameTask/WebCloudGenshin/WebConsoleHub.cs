@@ -38,6 +38,8 @@ public sealed class WebConsoleHub
 
     private const int MaxHistory = 500;
 
+    private volatile bool _enabled;
+
     public int ClientCount => _clients.Count;
 
     public bool HasClients => !_clients.IsEmpty;
@@ -51,6 +53,11 @@ public sealed class WebConsoleHub
     /// </summary>
     public void PushLog(WebConsoleLogEntry entry)
     {
+        if (!_enabled)
+        {
+            return;
+        }
+
         _history.Enqueue(entry);
         while (_history.Count > MaxHistory && _history.TryDequeue(out _))
         {
@@ -106,6 +113,25 @@ public sealed class WebConsoleHub
     public void RegisterClient(WebSocket ws) => _clients[ws] = 0;
 
     public void UnregisterClient(WebSocket ws) => _clients.TryRemove(ws, out _);
+
+    public void StartSession()
+    {
+        ClearHistory();
+        _enabled = true;
+    }
+
+    public void StopSession()
+    {
+        _enabled = false;
+        ClearHistory();
+    }
+
+    private void ClearHistory()
+    {
+        while (_history.TryDequeue(out _))
+        {
+        }
+    }
 
     private async Task TrySendAsync(WebSocket ws, string json)
     {
