@@ -262,6 +262,11 @@ public partial class AllConfig : ObservableObject
     public HardwareAccelerationConfig HardwareAccelerationConfig { get; set; } = new();
 
     /// <summary>
+    /// 网页云原神桥接配置
+    /// </summary>
+    public BrowserBridgeConfig BrowserBridgeConfig { get; set; } = new();
+
+    /// <summary>
     /// 桌面分身配置
     /// </summary>
     public ChildSessionConfig ChildSessionConfig { get; set; } = new();
@@ -302,6 +307,7 @@ public partial class AllConfig : ObservableObject
         PathingConditionConfig.PropertyChanged += OnAnyPropertyChanged;
         DevConfig.PropertyChanged += OnAnyPropertyChanged;
         HardwareAccelerationConfig.PropertyChanged += OnAnyPropertyChanged;
+        BrowserBridgeConfig.PropertyChanged += OnAnyPropertyChanged;
         ChildSessionConfig.PropertyChanged += OnAnyPropertyChanged;
         SkillCdConfig.PropertyChanged += OnAnyPropertyChanged;
     }

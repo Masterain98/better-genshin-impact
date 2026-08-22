@@ -159,6 +159,97 @@
                         </b:Interaction.Triggers>
                     </ComboBox>
                 </Grid>
+                <Grid Margin="16"
+                      Visibility="{Binding IsBridgeMode, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  FontTypography="Body"
+                                  Text="桥接监听地址"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="Bridge 服务监听的网卡地址。选择本机(127.0.0.1)仅允许本机连接；选择其他网卡/全部网卡可允许远程主机连接到本机的 BGI"
+                                  TextWrapping="Wrap" />
+                    <ComboBox Grid.Row="0"
+                              Grid.RowSpan="2"
+                              Grid.Column="1"
+                              Margin="0,0,36,0"
+                              MinWidth="240"
+                              DisplayMemberPath="Display"
+                              ItemsSource="{Binding ListenAddressOptions, Mode=OneWay}"
+                              SelectedValue="{Binding Config.BrowserBridgeConfig.ListenAddress, Mode=TwoWay}"
+                              SelectedValuePath="Value" />
+                </Grid>
+                <Grid Margin="16"
+                      Visibility="{Binding IsBridgeMode, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  FontTypography="Body"
+                                  Text="桥接端口"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="Chromium 桥接插件模式下，Bridge 服务监听的端口（默认 51888）"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBox Grid.Row="0"
+                                Grid.RowSpan="2"
+                                Grid.Column="1"
+                                MinWidth="120"
+                                Margin="0,0,36,0"
+                                Text="{Binding Config.BrowserBridgeConfig.Port, Mode=TwoWay}" />
+                </Grid>
+                <Grid Margin="16"
+                      Visibility="{Binding IsBridgeMode, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  FontTypography="Body"
+                                  Text="Token 验证令牌"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Grid.Column="0"
+                                  Margin="0,0,16,0"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="与 Chrome 扩展高级设置中的 Token 保持一致。留空表示不校验，监听非回环地址时建议设置以防止被冒名连接"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBox Grid.Row="0"
+                                Grid.RowSpan="2"
+                                Grid.Column="1"
+                                MinWidth="240"
+                                Margin="0,0,36,0"
+                                MaxLength="24"
+                                Text="{Binding Config.BrowserBridgeConfig.Token, Mode=TwoWay}" />
+                </Grid>
                 <Separator Margin="-18,0" BorderThickness="0,1,0,0" />
                 <Grid Margin="16">
                     <Grid.RowDefinitions>
@@ -341,6 +432,32 @@
                 </Grid>
             </StackPanel>
         </ui:CardExpander>
+
+        <!--  网页云原神 - 网页控制台入口  -->
+        <ui:CardControl Margin="0,0,0,12"
+                        Icon="{ui:SymbolIcon Globe24}"
+                        Visibility="{Binding WebConsoleVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <ui:CardControl.Header>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <ui:TextBlock Grid.Row="0"
+                                  FontTypography="Body"
+                                  Text="网页云控制台"
+                                  TextWrapping="Wrap" />
+                    <ui:TextBlock Grid.Row="1"
+                                  Foreground="{ui:ThemeResource TextFillColorTertiaryBrush}"
+                                  Text="在浏览器中查看 BGI 的工作日志与进度（仅网页云原神模式运行时显示）"
+                                  TextWrapping="Wrap" />
+                </Grid>
+            </ui:CardControl.Header>
+            <ui:Button Margin="0,0,36,0"
+                       Command="{Binding OpenWebConsoleCommand}"
+                       Content="打开网页控制台"
+                       Icon="{ui:SymbolIcon Open24}" />
+        </ui:CardControl>
 
         <!--  原神，启动！  -->
         <ui:CardExpander Margin="0,0,0,12"

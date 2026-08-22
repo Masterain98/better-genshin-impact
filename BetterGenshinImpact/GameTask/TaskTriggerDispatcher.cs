@@ -11,9 +11,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.GameLoading;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using Fischless.GameCapture.Graphics;
 using BetterGenshinImpact.Service;
 using BetterGenshinImpact.Service.Model;
@@ -38,6 +40,7 @@ namespace BetterGenshinImpact.GameTask
 
         private static readonly object _locker = new();
         private int _frameIndex = 0;
+        private bool _webFrameWaitLogged;
 
         private RECT _gameRect = RECT.Empty;
         private bool _prevGameActive;
@@ -130,12 +133,20 @@ namespace BetterGenshinImpact.GameTask
         {
             // 初始化截图器
             ChatUiHotkeyGuard.Reset();
-            GameCapture = GameCaptureFactory.Create(mode);
-            // 激活窗口 保证后面能够正常获取窗口信息
-            SystemControl.ActivateWindow(hWnd);
+            var isWeb = mode == CaptureModes.WebCloudGenshin;
+            GameCapture = isWeb ? new BrowserBridgeCapture() : GameCaptureFactory.Create(mode);
 
-            // 初始化任务上下文(一定要在初始化触发器前完成)
-            TaskContext.Instance().Init(hWnd);
+            if (isWeb)
+            {
+                // 网页云原神：没有真实窗口，跳过窗口激活，使用桥接模式初始化任务上下文
+                TaskContext.Instance().InitForWeb();
+            }
+            else
+            {
+                // 激活窗口 保证后面能够正常获取窗口信息
+                SystemControl.ActivateWindow(hWnd);
+                TaskContext.Instance().Init(hWnd);
+            }
 
             // 初始化触发器(一定要在任务上下文初始化完毕后使用)
             _triggers = GameTaskManager.LoadInitialTriggers();
@@ -154,14 +165,18 @@ namespace BetterGenshinImpact.GameTask
                 }
             );
 
-            // 使用 SetWinEventHook 监听窗口移动和大小变化事件
-            _winEventProc = WinEventCallback;
-            var flags = (User32.WINEVENT)(WINEVENT_SKIPOWNPROCESS | WINEVENT_SKIPOWNTHREAD);
-            _winEventHookMoveSize = User32.SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, default, _winEventProc, 0, 0, flags);
-            _winEventHookLocation = User32.SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, default, _winEventProc, 0, 0, flags);
+            if (!isWeb)
+            {
+                // 使用 SetWinEventHook 监听窗口移动和大小变化事件（网页模式无窗口）
+                _winEventProc = WinEventCallback;
+                var flags = (User32.WINEVENT)(WINEVENT_SKIPOWNPROCESS | WINEVENT_SKIPOWNTHREAD);
+                _winEventHookMoveSize = User32.SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, default, _winEventProc, 0, 0, flags);
+                _winEventHookLocation = User32.SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, default, _winEventProc, 0, 0, flags);
+            }
 
             // 启动定时器
             _frameIndex = 0;
+            _webFrameWaitLogged = false;
             _timer.Interval = interval;
             if (!_timer.Enabled)
             {
@@ -234,7 +249,7 @@ namespace BetterGenshinImpact.GameTask
                 if (GameCapture == null || !GameCapture.IsCapturing)
                 {
                     ChatUiHotkeyGuard.Reset();
-                    if (!TaskContext.Instance().SystemInfo.GameProcess.HasExited)
+                    if (TaskContext.Instance().SystemInfo.GameProcess?.HasExited != true)
                     {
                         _logger.LogError("截图器未初始化!");
                     }
@@ -250,12 +265,18 @@ namespace BetterGenshinImpact.GameTask
                     return;
                 }
                 
-                // 如果是最小化状态，直接不进行截图
-                if (SystemControl.IsGenshinImpactMinimized())
+                // 网页云原神模式：无窗口前台 / 最小化概念，始终视为前台并继续捕获
+                var isWeb = TaskContext.Instance().IsWebCloud;
+                var active = true;
+                if (!isWeb)
                 {
-                    ChatUiHotkeyGuard.Reset();
-                    PictureInPictureService.Hide();
-                    return;
+                    // 如果是最小化状态，直接不进行截图
+                    if (SystemControl.IsGenshinImpactMinimized())
+                    {
+                        ChatUiHotkeyGuard.Reset();
+                        PictureInPictureService.Hide();
+                        return;
+                    }
                 }
 
                 // 检查游戏是否在前台
@@ -265,12 +286,15 @@ namespace BetterGenshinImpact.GameTask
                                                  && autoSkipConfig.PictureInPictureEnabled
                                                  && !PictureInPictureService.IsManuallyClosed
                                                  && TaskControl.TaskSemaphore.CurrentCount == 1; // 没有任务持有锁（也就是没有任务正在运行）
-                var active = SystemControl.IsGenshinImpactActive();
+                if (!isWeb)
+                {
+                    active = SystemControl.IsGenshinImpactActive();
+                }
                 if (!active)
                 {
                     ChatUiHotkeyGuard.Reset();
                     // 检查游戏是否已结束
-                    if (TaskContext.Instance().SystemInfo.GameProcess.HasExited)
+                    if (TaskContext.Instance().SystemInfo.GameProcess?.HasExited == true)
                     {
                         _logger.LogInformation("游戏已退出，BetterGI 自动停止截图器");
                         UiTaskStopTickEvent?.Invoke(sender, e);
@@ -323,28 +347,36 @@ namespace BetterGenshinImpact.GameTask
                 else
                 {
                     PictureInPictureService.Hide(resetManual: true);
-                    // if (!_prevGameActive)
-                    // {
-                    maskWindow.BeginInvoke(() =>
-                    {
-                        if (maskWindow.IsExist())
-                        {
-                            maskWindow.Show();
-                            if (!_prevGameActive)
-                            {
-                                maskWindow.BringToTop();
-                            }
-                        }
-                    });
-                    _customHtmlMaskService?.ShowIfEnabled();
-                    HtmlMaskWindow.ShowAll();
-                    // }
 
-                    _prevGameActive = active;
-                    // // 移动游戏窗口的时候同步遮罩窗口的位置,此时不进行捕获
-                    if (SyncMaskWindowPosition())
+                    if (!isWeb)
                     {
-                        return;
+                        // if (!_prevGameActive)
+                        // {
+                        maskWindow.BeginInvoke(() =>
+                        {
+                            if (maskWindow.IsExist())
+                            {
+                                maskWindow.Show();
+                                if (!_prevGameActive)
+                                {
+                                    maskWindow.BringToTop();
+                                }
+                            }
+                        });
+                        _customHtmlMaskService?.ShowIfEnabled();
+                        HtmlMaskWindow.ShowAll();
+                        // }
+
+                        _prevGameActive = active;
+                        // // 移动游戏窗口的时候同步遮罩窗口的位置,此时不进行捕获
+                        if (SyncMaskWindowPosition())
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        _prevGameActive = active;
                     }
                 }
 
@@ -369,9 +401,31 @@ namespace BetterGenshinImpact.GameTask
 
                 if (bitmap == null)
                 {
+                    if (isWeb)
+                    {
+                        // 网页云原神模式：扩展尚未连接或未推送画面帧，属正常等待，不刷屏。
+                        if (!BrowserBridgeServer.Instance.FrameConnected)
+                        {
+                            if (!_webFrameWaitLogged)
+                            {
+                                _webFrameWaitLogged = true;
+                                _logger.LogInformation("等待 Chrome 扩展连接并推送画面帧（网页云原神桥接尚未收到画面）…");
+                            }
+
+                            return;
+                        }
+
+                        // 已连接但单帧为空，属偶发，记录调试即可。
+                        _logger.LogDebug("网页云原神本帧为空，已跳过");
+                        return;
+                    }
+
                     _logger.LogWarning("截图失败!");
                     return;
                 }
+
+                // 收到有效画面后重置等待提示标记，便于扩展断线重连时再次提示。
+                _webFrameWaitLogged = false;
 
                 if (shouldShowPictureInPicture && !active)
                 {
@@ -527,6 +581,11 @@ namespace BetterGenshinImpact.GameTask
         }
 
         public void TakeScreenshot()
+        {
+            _ = Task.Run(TakeScreenshotCore);
+        }
+
+        private void TakeScreenshotCore()
         {
             try
             {

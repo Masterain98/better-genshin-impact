@@ -19,4 +19,8 @@ public enum CaptureModes
     [Description("WindowsGraphicsCapture（HDR）")]
     [DefaultValue(3)]
     WindowsGraphicsCaptureHdr = 3,
+
+    [Description("Chromium 桥接插件")]
+    [DefaultValue(4)]
+    WebCloudGenshin = 4,
 }

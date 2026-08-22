@@ -437,18 +437,34 @@ namespace BetterGenshinImpact.ViewModel
                 && Config.MaskWindowConfig.IsOverlayMetricEnabled(OverlayMetricItem.GameFps) == true
                 && !_fpsStarted)
             {
-                // FPS 由 PresentMon 长任务持续采样，只有用户勾选游戏帧率时才启动一次，避免无意义后台采样。
-                _fpsStarted = true;
-                nint targetHWnd = TaskContext.Instance().GameHandle;
-                _ = User32.GetWindowThreadProcessId(targetHWnd, out var pid);
-                Task.Run(async () =>
+                if (TaskContext.Instance().IsWebCloud)
                 {
-                    await FpsInspector.StartForeverAsync(new FpsRequest(pid), result =>
+                    // 网页云原神模式没有真实游戏窗口 / 进程，PresentMon 无法按 PID 附加，跳过 FPS 采样避免异常。
+                    _fpsStarted = true;
+                    _logger.LogDebug("网页云原神模式无游戏进程，跳过 PresentMon FPS 采样");
+                }
+                else
+                {
+                    nint targetHWnd = TaskContext.Instance().GameHandle;
+                    User32.GetWindowThreadProcessId(targetHWnd, out var pid);
+                    if (targetHWnd != IntPtr.Zero && pid != 0)
                     {
-                        Fps = $"{result.Fps:0}";
-                        _overlayMetricsService?.UpdateGameFps(result.Fps);
-                    });
-                });
+                        _fpsStarted = true;
+                        // FPS 由 PresentMon 长任务持续采样，只有用户勾选游戏帧率时才启动一次，避免无意义后台采样。
+                        Task.Run(async () =>
+                        {
+                            await FpsInspector.StartForeverAsync(new FpsRequest(pid), result =>
+                            {
+                                Fps = $"{result.Fps:0}";
+                                _overlayMetricsService?.UpdateGameFps(result.Fps);
+                            });
+                        });
+                    }
+                    else
+                    {
+                        _logger.LogDebug("未获取到原神窗口句柄，跳过 FPS 采样");
+                    }
+                }
             }
 
             _overlayMetricsService?.Refresh();

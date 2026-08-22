@@ -22,7 +22,7 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
     public class AutoFishingTask : ISoloTask
     {
         private readonly ILogger _logger = App.GetLogger<AutoFishingTask>();
-        private readonly InputSimulator input = Simulation.SendInput;
+        private readonly IInputSimulator input = Simulation.SendInput;
         public string Name => "钓鱼独立任务";
 
         private CancellationToken _ct;
@@ -90,7 +90,7 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
                                                     .CheckThrowRodResult("抛竿检查")
                                                 .End()
                                                 .Parallel("下杆中", new ParallelPolicy.SuccessOnOne())
-                                                    .CheckThrowRod("检查抛竿结果", _logger)    // todo 后面串联一个召回率高的下杆中检测方法
+                                                    .CheckThrowRod("检查抛竿结果", _logger)
                                                     .FishBite("自动提竿", _logger, input, ocrService, cultureInfo: param.GameCultureInfo, stringLocalizer: param.StringLocalizer)
                                                     .FishBiteTimeout("下杆超时检查", param.ThrowRodTimeOutTimeoutSeconds, _logger, input)
                                                 .End()
@@ -121,70 +121,6 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
                 behaviourTree.AddVisitor(new ScreenshotVisitor(_logger));
             }
 
-            /*
-            Blackboard blackboard = new Blackboard(_predictor, this.Sleep);
-
-            var behaviourTree = FluentBuilder.Create<ImageRegion>()
-                .Sequence("钓鱼并确保完成后退出钓鱼模式")
-                    .MySimpleParallel("在整体超时时间内钓鱼", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                        .Sequence("调整视角并钓鱼")
-                            .PushLeaf(() => new MoveViewpointDown("调整视角至俯视", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                            .MySimpleParallel("找鱼20秒", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                                .PushLeaf(() => new TurnAround("转圈圈调整视角", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                .PushLeaf(() => new FindFishTimeout("找到鱼", 20, blackboard, _logger, param.SaveScreenshotOnKeyTick))
-                            .End()
-                            .PushLeaf(() => new EnterFishingMode("进入钓鱼模式", blackboard, _logger, param.SaveScreenshotOnKeyTick, input, session, prototypes, cultureInfo: param.GameCultureInfo, stringLocalizer: param.StringLocalizer))
-                            .UntilFailed(@"\")
-                                .Sequence("一直钓鱼直到没鱼")
-                                    .AlwaysSucceed(@"\")
-                                        .Sequence("从找鱼开始")
-                                            .PushLeaf(() => new MoveViewpointDown("调整视角至俯视", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                            .MySimpleParallel("找鱼10秒", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                                                .UntilSuccess("找鱼 + 初始状态确认")
-                                                    .Sequence("-")
-                                                        .PushLeaf(() => new CheckInitalState("初始状态确认", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                                        .PushLeaf(() => new GetFishpond("检测鱼群", blackboard, _logger, param.SaveScreenshotOnKeyTick))
-                                                    .End()
-                                                .End()
-                                                .PushLeaf(() => new FindFishTimeout("确认初始状态和找到鱼", 10, blackboard, _logger, param.SaveScreenshotOnKeyTick))
-                                            .End()
-                                            .PushLeaf(() => new ChooseBait("选择鱼饵", blackboard, _logger, param.SaveScreenshotOnKeyTick, TaskContext.Instance().SystemInfo, input, session, prototypes))
-                                            .MySimpleParallel("抛竿直到成功或出错", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                                                .UntilSuccess("重复抛竿")
-                                                    .Sequence("-")
-                                                        .PushLeaf(() => new MoveViewpointDown("调整视角至俯视", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                                            //.MySimpleParallel("举起鱼竿并抛竿", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                                                            //    .PushLeaf(() => new LiftAndHold("举起鱼竿", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                                            .PushLeaf(() => new ThrowRod("抛竿", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                                    //.End()
-                                                    .End()
-                                                .End()
-                                                .Do("抛竿检查", _ => (blackboard.abort || blackboard.throwRodNoTarget || blackboard.throwRodNoBaitFish) ? BehaviourStatus.Failed : BehaviourStatus.Running)
-                                            .End()
-                                            .MySimpleParallel("下杆中", SimpleParallelPolicy.OnlyOneMustSucceed)
-                                                .PushLeaf(() => new CheckThrowRod("检查抛竿结果", blackboard, _logger, param.SaveScreenshotOnKeyTick))    // todo 后面串联一个召回率高的下杆中检测方法
-                                                .PushLeaf(() => new FishBite("自动提竿", blackboard, _logger, param.SaveScreenshotOnKeyTick, input, ocrService, cultureInfo: param.GameCultureInfo, stringLocalizer: param.StringLocalizer))
-                                                .PushLeaf(() => new FishBiteTimeout("下杆超时检查", param.ThrowRodTimeOutTimeoutSeconds, _logger, param.SaveScreenshotOnKeyTick, input))
-                                            .End()
-                                            .MySimpleParallel("拉条中", policy: SimpleParallelPolicy.OnlyOneMustSucceed)
-                                                .PushLeaf(() => new CheckRaiseHook("检查提竿结果", blackboard, _logger, param.SaveScreenshotOnKeyTick))
-                                                .Sequence("拉条序列")
-                                                    .PushLeaf(() => new GetFishBoxArea("等待拉条出现", blackboard, _logger, param.SaveScreenshotOnKeyTick))
-                                                    .PushLeaf(() => new Fishing("钓鱼拉条", blackboard, _logger, param.SaveScreenshotOnKeyTick, input))
-                                                .End()
-                                            .End()
-                                        .End()
-                                    .End()
-                                    .Do("冒泡-终止检查", _ => blackboard.abort ? BehaviourStatus.Failed : BehaviourStatus.Succeeded)
-                                .End()
-                            .End()
-                        .End()
-                        .PushLeaf(() => new WholeProcessTimeout("检查整体超时", param.WholeProcessTimeoutSeconds, _logger, param.SaveScreenshotOnKeyTick))
-                    .End()
-                    .PushLeaf(() => new QuitFishingMode("退出钓鱼模式", blackboard, _logger, param.SaveScreenshotOnKeyTick, input, param.GameCultureInfo, param.StringLocalizer))
-                .End()
-                .Build();
-            */
             _logger.LogInformation("→ {Text}", "自动钓鱼，启动！");
             _logger.LogWarning("请不要携带任何{Msg}，极有可能会误识别导致拖慢速度！", "跟宠");
             _logger.LogInformation(
@@ -199,7 +135,7 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
                 var prevManualGc = DateTime.MinValue;
                 while (!ct.IsCancellationRequested)
                 {
-                    if (!SystemControl.IsGenshinImpactActiveByProcess())
+                    if (!TaskContext.Instance().IsWebCloud && !SystemControl.IsGenshinImpactActiveByProcess())
                     {
                         var name = SystemControl.GetActiveByProcess();
                         _logger.LogWarning($"当前获取焦点的窗口为: {name}，不是原神，停止执行");
@@ -210,10 +146,7 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
 
                     if (behaviourTree.Root.Status != Status.Running)
                     {
-                        //string snapshot = CsTrees.Display.Display.AsciiTree(behaviourTree.Root, showStatus: true);
-                        //_logger.LogDebug(snapshot);
                         _logger.LogInformation("钓鱼结束");
-
                         break;
                     }
 
@@ -248,8 +181,6 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
             }
 
             _logger.LogInformation("→ 钓鱼任务结束");
-
-            return;
         }
 
         public void Sleep(int millisecondsTimeout)

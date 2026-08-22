@@ -46,7 +46,7 @@ namespace BetterGenshinImpact.GameTask.Model
         /// </summary>
         public Rect ScaleMax1080PCaptureRect { get; set; }
 
-        public Process GameProcess { get; }
+        public Process? GameProcess { get; }
 
         public string GameProcessName { get; }
 

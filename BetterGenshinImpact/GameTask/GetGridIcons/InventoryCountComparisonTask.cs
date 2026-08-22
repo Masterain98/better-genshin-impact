@@ -54,7 +54,7 @@ internal sealed class InventoryCountComparisonTask : ISoloTask
     private const int MaxPages = 100;
     private readonly InventoryCountComparisonTarget target;
     private readonly ILogger logger = App.GetLogger<InventoryCountComparisonTask>();
-    private readonly InputSimulator input = Simulation.SendInput;
+    private readonly IInputSimulator input = Simulation.SendInput;
 
     /// <summary>
     /// 创建指定目标的数量 OCR 对比任务。
