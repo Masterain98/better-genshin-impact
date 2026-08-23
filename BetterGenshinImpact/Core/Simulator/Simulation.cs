@@ -37,7 +37,11 @@ public class Simulation
         {
             try
             {
-                TaskContext.Instance().Input?.ReleaseAllAsync().Wait(TimeSpan.FromMilliseconds(500));
+                var releaseTask = TaskContext.Instance().Input?.ReleaseAllAsync();
+                if (releaseTask != null && !releaseTask.Wait(TimeSpan.FromMilliseconds(500)))
+                {
+                    TaskControl.Logger.LogWarning("释放网页输入状态超时，释放命令仍在后台排队");
+                }
             }
             catch (Exception e)
             {
