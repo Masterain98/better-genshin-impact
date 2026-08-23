@@ -342,7 +342,7 @@ public class TaskControl
             return false;
         }
 
-        if (server.FrameConnected && server.HasFrame)
+        if (server.FrameConnected && server.HasFreshFrame)
         {
             return true;
         }
@@ -359,7 +359,7 @@ public class TaskControl
                 return false;
             }
 
-            if (server.FrameConnected && server.HasFrame)
+            if (server.FrameConnected && server.HasFreshFrame)
             {
                 return true;
             }
@@ -382,7 +382,7 @@ public class TaskControl
             waited++;
         }
 
-        return server.FrameConnected && server.HasFrame;
+        return server.FrameConnected && server.HasFreshFrame;
     }
 
     public static Mat? CaptureGameImageNoRetry(IGameCapture? gameCapture)

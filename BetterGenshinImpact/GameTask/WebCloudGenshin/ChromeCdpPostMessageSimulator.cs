@@ -151,13 +151,13 @@ public sealed class ChromeCdpPostMessageSimulator : PostMessageSimulator
 
     private static double ClampX(int x)
     {
-        var max = TaskContext.Instance().SystemInfo.GameScreenSize.Width;
-        return x < 0 ? 0 : (x > max ? max : x);
+        var max = Math.Max(0, TaskContext.Instance().SystemInfo.GameScreenSize.Width - 1);
+        return Math.Clamp(x, 0, max);
     }
 
     private static double ClampY(int y)
     {
-        var max = TaskContext.Instance().SystemInfo.GameScreenSize.Height;
-        return y < 0 ? 0 : (y > max ? max : y);
+        var max = Math.Max(0, TaskContext.Instance().SystemInfo.GameScreenSize.Height - 1);
+        return Math.Clamp(y, 0, max);
     }
 }

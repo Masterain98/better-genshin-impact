@@ -51,7 +51,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private readonly object _frameLock = new();
     private Mat? _latestFrame;
-    private DateTime _lastFrameTime = DateTime.MinValue;
+    private DateTime _lastFrameTimeUtc = DateTime.MinValue;
 
     private volatile WebSocket? _controlSocket;
     private volatile WebSocket? _frameSocket;
@@ -146,7 +146,29 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
-    public TimeSpan FrameAge => DateTime.Now - _lastFrameTime;
+    public bool HasFreshFrame
+    {
+        get
+        {
+            lock (_frameLock)
+            {
+                return IsFrameFreshUnsafe();
+            }
+        }
+    }
+
+    public TimeSpan FrameAge
+    {
+        get
+        {
+            lock (_frameLock)
+            {
+                return _lastFrameTimeUtc == DateTime.MinValue
+                    ? TimeSpan.MaxValue
+                    : DateTime.UtcNow - _lastFrameTimeUtc;
+            }
+        }
+    }
 
     private BrowserBridgeServer()
     {
@@ -621,45 +643,59 @@ public sealed class BrowserBridgeServer : IDisposable
         Array.Copy(data, payloadStart, payload, 0, payloadLen);
 
         Mat? mat = null;
-        if (codec is 0 or 1) // JPEG 或 WEBP
+        try
         {
-            mat = Cv2.ImDecode(payload, ImreadModes.Color);
-        }
-        else
-        {
-            // H.264 视频路径需 BetterGI 侧 WebCodecs VideoDecoder 支持，当前仅解码 JPEG/WebP。
-            _logger.LogWarning("桥接收到暂不支持的编码 codec={Codec}（BetterGI 当前仅解码 JPEG/WebP）", codec);
-            return;
-        }
-
-        if (mat == null || mat.Empty())
-        {
-            mat?.Dispose();
-            _logger.LogWarning("桥接帧解码失败");
-            return;
-        }
-
-        // 统一缩放到配置的逻辑分辨率（默认 1920×1080），保证后续模板识别的坐标系一致。
-        if (mat.Width != clientState.LogicalWidth || mat.Height != clientState.LogicalHeight)
-        {
-            var resized = new Mat();
-            Cv2.Resize(mat, resized, new OpenCvSharp.Size(clientState.LogicalWidth, clientState.LogicalHeight));
-            mat.Dispose();
-            mat = resized;
-        }
-
-        lock (_frameLock)
-        {
-            if (!IsActiveClient(ws, clientState))
+            if (codec is 0 or 1) // JPEG 或 WEBP
             {
-                mat.Dispose();
+                mat = Cv2.ImDecode(payload, ImreadModes.Color);
+            }
+            else
+            {
+                // H.264 视频路径需 BetterGI 侧 WebCodecs VideoDecoder 支持，当前仅解码 JPEG/WebP。
+                _logger.LogWarning("桥接收到暂不支持的编码 codec={Codec}（BetterGI 当前仅解码 JPEG/WebP）", codec);
                 return;
             }
 
-            _latestFrame?.Dispose();
-            _latestFrame = mat;
-            _lastFrameTime = DateTime.Now;
-            _hasReceivedFrameInSession = true;
+            if (mat == null || mat.Empty())
+            {
+                _logger.LogWarning("桥接帧解码失败");
+                return;
+            }
+
+            // 统一缩放到配置的逻辑分辨率（默认 1920×1080），保证后续模板识别的坐标系一致。
+            if (mat.Width != clientState.LogicalWidth || mat.Height != clientState.LogicalHeight)
+            {
+                Mat? resized = new Mat();
+                try
+                {
+                    Cv2.Resize(mat, resized, new OpenCvSharp.Size(clientState.LogicalWidth, clientState.LogicalHeight));
+                    mat.Dispose();
+                    mat = resized;
+                    resized = null!;
+                }
+                finally
+                {
+                    resized?.Dispose();
+                }
+            }
+
+            lock (_frameLock)
+            {
+                if (!IsActiveClient(ws, clientState))
+                {
+                    return;
+                }
+
+                _latestFrame?.Dispose();
+                _latestFrame = mat;
+                _lastFrameTimeUtc = DateTime.UtcNow;
+                _hasReceivedFrameInSession = true;
+                mat = null;
+            }
+        }
+        finally
+        {
+            mat?.Dispose();
         }
     }
 
@@ -982,8 +1018,20 @@ public sealed class BrowserBridgeServer : IDisposable
     {
         lock (_frameLock)
         {
-            return _latestFrame?.Clone();
+            return IsFrameFreshUnsafe() ? _latestFrame!.Clone() : null;
         }
+    }
+
+    private bool IsFrameFreshUnsafe()
+    {
+        if (_latestFrame == null || _lastFrameTimeUtc == DateTime.MinValue)
+        {
+            return false;
+        }
+
+        var targetFps = Math.Max(1, _sessionTargetFps);
+        var maxAge = TimeSpan.FromSeconds(Math.Max(2d, 3d / targetFps));
+        return DateTime.UtcNow - _lastFrameTimeUtc <= maxAge;
     }
 
     /// <summary>
@@ -1140,6 +1188,7 @@ public sealed class BrowserBridgeServer : IDisposable
         {
             _latestFrame?.Dispose();
             _latestFrame = null;
+            _lastFrameTimeUtc = DateTime.MinValue;
         }
     }
 
