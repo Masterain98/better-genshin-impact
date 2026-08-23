@@ -149,7 +149,7 @@ namespace BetterGenshinImpact.ViewModel
         private readonly OverlayMetricsService? _overlayMetricsService = App.GetService<OverlayMetricsService>();
         private bool _isRestoringMapMaskState;
         private bool _metricsSubscribed;
-        private bool _fpsStarted;
+        private int _fpsStarted;
 
         public MaskWindowViewModel()
         {
@@ -435,29 +435,39 @@ namespace BetterGenshinImpact.ViewModel
 
             if (Config?.MaskWindowConfig.ShowOverlayMetrics == true
                 && Config.MaskWindowConfig.IsOverlayMetricEnabled(OverlayMetricItem.GameFps) == true
-                && !_fpsStarted)
+                && Volatile.Read(ref _fpsStarted) == 0)
             {
                 if (TaskContext.Instance().IsWebCloud)
                 {
                     // 网页云原神模式没有真实游戏窗口 / 进程，PresentMon 无法按 PID 附加，跳过 FPS 采样避免异常。
-                    _fpsStarted = true;
                     _logger.LogDebug("网页云原神模式无游戏进程，跳过 PresentMon FPS 采样");
                 }
                 else
                 {
                     nint targetHWnd = TaskContext.Instance().GameHandle;
                     User32.GetWindowThreadProcessId(targetHWnd, out var pid);
-                    if (targetHWnd != IntPtr.Zero && pid != 0)
+                    if (targetHWnd != IntPtr.Zero && pid != 0
+                        && Interlocked.CompareExchange(ref _fpsStarted, 1, 0) == 0)
                     {
-                        _fpsStarted = true;
                         // FPS 由 PresentMon 长任务持续采样，只有用户勾选游戏帧率时才启动一次，避免无意义后台采样。
-                        Task.Run(async () =>
+                        _ = Task.Run(async () =>
                         {
-                            await FpsInspector.StartForeverAsync(new FpsRequest(pid), result =>
+                            try
                             {
-                                Fps = $"{result.Fps:0}";
-                                _overlayMetricsService?.UpdateGameFps(result.Fps);
-                            });
+                                await FpsInspector.StartForeverAsync(new FpsRequest(pid), result =>
+                                {
+                                    Fps = $"{result.Fps:0}";
+                                    _overlayMetricsService?.UpdateGameFps(result.Fps);
+                                });
+                            }
+                            catch (Exception e)
+                            {
+                                _logger.LogWarning(e, "PresentMon FPS 采样异常结束");
+                            }
+                            finally
+                            {
+                                Volatile.Write(ref _fpsStarted, 0);
+                            }
                         });
                     }
                     else

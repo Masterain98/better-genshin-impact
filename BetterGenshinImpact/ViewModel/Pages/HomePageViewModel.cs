@@ -56,6 +56,7 @@ namespace BetterGenshinImpact.ViewModel.Pages;
 public partial class HomePageViewModel : ViewModel, IDisposable
 {
     private bool _disposed;
+    private int _isStopping;
     [ObservableProperty] private IEnumerable<EnumItem<CaptureModes>> _modeNames = EnumExtensions.ToEnumItems<CaptureModes>();
 
     [ObservableProperty] private string? _selectedMode = CaptureModes.BitBlt.ToString();
@@ -154,7 +155,7 @@ public partial class HomePageViewModel : ViewModel, IDisposable
             {
                 if (_taskDispatcherEnabled)
                 {
-                    OnStopTrigger();
+                    _ = OnStopTrigger();
                 }
                 else
                 {
@@ -260,7 +261,7 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private void OnClosed()
     {
         CancelBannerDownload();
-        OnStopTrigger();
+        Stop();
         // 等待任务结束
         _maskWindow?.Close();
     }
@@ -290,7 +291,7 @@ public partial class HomePageViewModel : ViewModel, IDisposable
         if (TaskDispatcherEnabled)
         {
             _logger.LogInformation("► 切换捕获模式至[{Mode}]，截图器自动重启...", Config.CaptureMode);
-            OnStopTrigger();
+            await OnStopTrigger();
             await OnStartTriggerAsync();
         }
     }
@@ -490,9 +491,25 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private bool CanStopTrigger() => StopButtonEnabled;
 
     [RelayCommand(CanExecute = nameof(CanStopTrigger))]
-    private void OnStopTrigger()
+    private async Task OnStopTrigger()
     {
-        Stop();
+        if (Interlocked.CompareExchange(ref _isStopping, 1, 0) != 0)
+        {
+            return;
+        }
+
+        StartButtonEnabled = false;
+        StopButtonEnabled = false;
+        try
+        {
+            await StopAsync();
+        }
+        finally
+        {
+            StartButtonEnabled = true;
+            StopButtonEnabled = true;
+            Volatile.Write(ref _isStopping, 0);
+        }
     }
 
     [RelayCommand]
@@ -522,6 +539,8 @@ public partial class HomePageViewModel : ViewModel, IDisposable
             {
                 CancellationContext.Instance.Cancel(); // 取消独立任务的运行
 
+                _taskDispatcher.Stop();
+
                 // 网页云原神模式：关闭桥接服务，释放 HTTP / WS 端口并广播关闭信号
                 if (TaskContext.Instance().IsWebCloud)
                 {
@@ -529,28 +548,62 @@ public partial class HomePageViewModel : ViewModel, IDisposable
                     _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
                 }
 
-                _taskDispatcher.Stop();
-                if (_maskWindow != null && _maskWindow.IsExist())
-                {
-                    _maskWindow?.Hide();
-                }
-                else
-                {
-                    _maskWindow?.Close();
-                    _maskWindow = null;
-                }
-
-                TaskDispatcherEnabled = false;
-                WebConsoleVisible = false;
-                _mouseKeyMonitor.Unsubscribe();
-                TaskContext.Instance().IsInitialized = false;
+                CompleteStop();
             }
         }
     }
 
+    private async Task StopAsync()
+    {
+        bool stopBridge;
+        lock (this)
+        {
+            if (!TaskDispatcherEnabled)
+            {
+                return;
+            }
+
+            CancellationContext.Instance.Cancel();
+            _taskDispatcher.Stop();
+            stopBridge = TaskContext.Instance().IsWebCloud;
+        }
+
+        if (stopBridge)
+        {
+            await Task.Run(BrowserBridgeServer.Instance.Stop);
+            _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+        }
+
+        lock (this)
+        {
+            if (TaskDispatcherEnabled)
+            {
+                CompleteStop();
+            }
+        }
+    }
+
+    private void CompleteStop()
+    {
+        if (_maskWindow != null && _maskWindow.IsExist())
+        {
+            _maskWindow.Hide();
+        }
+        else
+        {
+            _maskWindow?.Close();
+            _maskWindow = null;
+        }
+
+        TaskDispatcherEnabled = false;
+        WebConsoleVisible = false;
+        _mouseKeyMonitor.Unsubscribe();
+        TaskContext.Instance().IsInitialized = false;
+    }
+
     private void OnUiTaskStopTick(object? sender, EventArgs e)
     {
-        UIDispatcherHelper.Invoke(Stop);
+        UIDispatcherHelper.Invoke(() => _ = OnStopTrigger());
     }
 
     private void OnUiTaskStartTick(object? sender, EventArgs e)

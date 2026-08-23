@@ -41,6 +41,7 @@ namespace BetterGenshinImpact.GameTask
         private static readonly object _locker = new();
         private int _frameIndex = 0;
         private bool _webFrameWaitLogged;
+        private int _screenshotInProgress;
 
         private RECT _gameRect = RECT.Empty;
         private bool _prevGameActive;
@@ -582,7 +583,23 @@ namespace BetterGenshinImpact.GameTask
 
         public void TakeScreenshot()
         {
-            _ = Task.Run(TakeScreenshotCore);
+            if (Interlocked.CompareExchange(ref _screenshotInProgress, 1, 0) != 0)
+            {
+                _logger.LogDebug("已有截图保存任务正在运行，忽略重复请求");
+                return;
+            }
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    TakeScreenshotCore();
+                }
+                finally
+                {
+                    Volatile.Write(ref _screenshotInProgress, 0);
+                }
+            });
         }
 
         private void TakeScreenshotCore()
@@ -595,16 +612,18 @@ namespace BetterGenshinImpact.GameTask
                     Directory.CreateDirectory(path);
                 }
 
-                Mat mat;
+                Mat capturedMat;
                 try
                 {
-                    mat = TaskControl.CaptureGameImage(GameCapture);
+                    capturedMat = TaskControl.CaptureGameImage(GameCapture);
                 }
                 catch (Exception)
                 {
                     _logger.LogInformation("截图失败，未获取到图像");
                     return;
                 }
+
+                using var mat = capturedMat;
 
                 var name = $@"{DateTime.Now:yyyyMMddHHmmssffff}.png";
                 var savePath = Global.Absolute($@"log\screenshot\{name}");
@@ -622,9 +641,6 @@ namespace BetterGenshinImpact.GameTask
                 {
                     Cv2.ImWrite(savePath, mat);
                 }
-
-                mat.Dispose();
-
                 _logger.LogInformation("截图已保存: {Name}", name);
             }
             catch (Exception e)
