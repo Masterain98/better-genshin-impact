@@ -74,6 +74,12 @@ namespace BetterGenshinImpact.GameTask.Model
                 throw new ArgumentException("网页云原神逻辑分辨率不得小于 800x600 ！");
             }
 
+            var expectedWidth = height * 16d / 9d;
+            if (Math.Abs(width - expectedWidth) > 1d)
+            {
+                throw new ArgumentException("网页云原神逻辑分辨率必须为 16:9（推荐 1920x1080）！");
+            }
+
             GameScreenSize = new RECT(0, 0, width, height);
 
             // 素材缩放比例不超过 1

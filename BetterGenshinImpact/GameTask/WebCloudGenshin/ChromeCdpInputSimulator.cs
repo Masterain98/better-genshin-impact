@@ -25,7 +25,7 @@ public sealed class ChromeCdpInputSimulator : IInputSimulator
     private readonly ChromeCdpKeyboardSimulator _keyboard;
     private readonly ChromeCdpMouseSimulator _mouse;
 
-    public ChromeCdpInputSimulator()
+    private ChromeCdpInputSimulator()
     {
         _keyboard = new ChromeCdpKeyboardSimulator(this);
         _mouse = new ChromeCdpMouseSimulator(this);
@@ -273,7 +273,7 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 
     public IMouseSimulator VerticalScroll(int scrollAmountInClicks)
     {
-        Input?.MouseWheelAsync(0, scrollAmountInClicks * 120, _lastX, _lastY);
+        Input?.MouseWheelAsync(0, -scrollAmountInClicks * 120, _lastX, _lastY);
         return this;
     }
 

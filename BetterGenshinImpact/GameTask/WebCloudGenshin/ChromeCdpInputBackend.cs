@@ -77,7 +77,7 @@ public sealed class ChromeCdpInputBackend
     }
 
     /// <summary>滚轮。</summary>
-    public Task MouseWheelAsync(double deltaX, double deltaY, double x = 960, double y = 540)
+    public Task MouseWheelAsync(double deltaX, double deltaY, double x, double y)
     {
         return SendAsync("mouse_wheel", new Dictionary<string, object?>
         {
@@ -102,7 +102,7 @@ public sealed class ChromeCdpInputBackend
     }
 
     /// <summary>释放指定鼠标按钮。</summary>
-    public Task MouseUpAsync(string button, double x = 960, double y = 540)
+    public Task MouseUpAsync(string button, double x, double y)
     {
         return SendAsync("mouse_up", new Dictionary<string, object?>
         {

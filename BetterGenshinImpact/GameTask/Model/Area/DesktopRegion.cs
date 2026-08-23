@@ -1,12 +1,16 @@
 ﻿using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.Common;
 using BetterGenshinImpact.GameTask.Model.Area.Converter;
 using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using BetterGenshinImpact.Helpers;
 using Fischless.WindowsInput;
+using Microsoft.Extensions.Logging;
+using System;
 using System.Drawing;
 using Fischless.GameCapture;
 using OpenCvSharp;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.Model.Area;
@@ -99,7 +103,7 @@ public class DesktopRegion : Region
         var input = TaskContext.Instance().Input;
         if (TaskContext.Instance().IsWebCloud && input != null)
         {
-            _ = input.MouseMoveRelativeAsync(dx, dy);
+            WaitForWebInput(input.MouseMoveRelativeAsync(dx, dy), "相对移动鼠标");
             return;
         }
 
@@ -119,7 +123,7 @@ public class DesktopRegion : Region
         }
 
         // 网页帧已由服务端缩放到本次会话的逻辑分辨率，捕获坐标就是桥接逻辑坐标。
-        _ = input.MouseClickAsync(captureX, captureY);
+        WaitForWebInput(input.MouseClickAsync(captureX, captureY), "点击鼠标", 100);
         return true;
     }
 
@@ -131,8 +135,28 @@ public class DesktopRegion : Region
             return false;
         }
 
-        _ = input.MouseMoveAbsoluteAsync(captureX, captureY);
+        WaitForWebInput(input.MouseMoveAbsoluteAsync(captureX, captureY), "移动鼠标");
         return true;
+    }
+
+    private static void WaitForWebInput(Task sendTask, string operation, int postDelayMs = 0)
+    {
+        try
+        {
+            if (!sendTask.Wait(TimeSpan.FromSeconds(2)))
+            {
+                TaskControl.Logger.LogWarning("网页输入{Operation}发送超时", operation);
+            }
+        }
+        catch (Exception e)
+        {
+            TaskControl.Logger.LogWarning(e, "网页输入{Operation}发送失败", operation);
+        }
+
+        if (postDelayMs > 0)
+        {
+            Thread.Sleep(postDelayMs);
+        }
     }
 
     public GameCaptureRegion Derive(Mat captureMat, int x, int y)
