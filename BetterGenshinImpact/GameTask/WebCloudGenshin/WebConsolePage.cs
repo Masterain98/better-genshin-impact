@@ -65,6 +65,7 @@ public static class WebConsolePage
   var countEl = document.getElementById('count');
   var clientsEl = document.getElementById('clients');
   var addrEl = document.getElementById('addr');
+  var maxLogEntries = 1000;
   var autoscroll = true;
   var count = 0;
 
@@ -83,6 +84,8 @@ public static class WebConsolePage
   function nearBottom() { return logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40; }
 
   function append(entry) {
+    var entryEl = document.createElement('div');
+    entryEl.className = 'entry';
     var row = document.createElement('div');
     row.className = 'row';
     var date = new Date(entry.Timestamp);
@@ -93,13 +96,18 @@ public static class WebConsolePage
     var src = document.createElement('span'); src.className = 'src'; src.textContent = entry.Source || '';
     var msg = document.createElement('span'); msg.className = 'msg'; msg.textContent = entry.Message || '';
     row.appendChild(t); row.appendChild(lv); row.appendChild(src); row.appendChild(msg);
-    logEl.appendChild(row);
+    entryEl.appendChild(row);
     if (entry.Exception) {
       var exc = document.createElement('div'); exc.className = 'exc'; exc.textContent = entry.Exception;
-      logEl.appendChild(exc);
+      entryEl.appendChild(exc);
     }
+    logEl.appendChild(entryEl);
     count++;
-    if (count % 50 === 0) updateCount();
+    while (count > maxLogEntries && logEl.firstElementChild) {
+      logEl.firstElementChild.remove();
+      count--;
+    }
+    updateCount();
     if (autoscroll && nearBottom()) logEl.scrollTop = logEl.scrollHeight;
   }
 
