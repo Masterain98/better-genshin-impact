@@ -212,7 +212,8 @@ public partial class HomePageViewModel : ViewModel, IDisposable
                     }
 
                     // 跳过 169.254.x.x 等 APIPA 链路本地地址，通常不可用
-                    if (IPAddress.IsLoopback(uip.Address) || uip.Address.GetAddressBytes()[0] == 169)
+                    var addressBytes = uip.Address.GetAddressBytes();
+                    if (IPAddress.IsLoopback(uip.Address) || (addressBytes[0] == 169 && addressBytes[1] == 254))
                     {
                         continue;
                     }
