@@ -1,5 +1,6 @@
 using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.GameTask;
+using System;
 using System.Threading;
 using Vanara.PInvoke;
 
