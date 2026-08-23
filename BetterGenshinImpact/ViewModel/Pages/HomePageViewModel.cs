@@ -56,7 +56,8 @@ namespace BetterGenshinImpact.ViewModel.Pages;
 public partial class HomePageViewModel : ViewModel, IDisposable
 {
     private bool _disposed;
-    private int _isStopping;
+    private readonly object _stopTaskLock = new();
+    private Task? _stopTask;
     [ObservableProperty] private IEnumerable<EnumItem<CaptureModes>> _modeNames = EnumExtensions.ToEnumItems<CaptureModes>();
 
     [ObservableProperty] private string? _selectedMode = CaptureModes.BitBlt.ToString();
@@ -492,13 +493,21 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private bool CanStopTrigger() => StopButtonEnabled;
 
     [RelayCommand(CanExecute = nameof(CanStopTrigger))]
-    private async Task OnStopTrigger()
+    private Task OnStopTrigger()
     {
-        if (Interlocked.CompareExchange(ref _isStopping, 1, 0) != 0)
+        lock (_stopTaskLock)
         {
-            return;
-        }
+            if (_stopTask is not { IsCompleted: false })
+            {
+                _stopTask = StopWithUiStateAsync();
+            }
 
+            return _stopTask;
+        }
+    }
+
+    private async Task StopWithUiStateAsync()
+    {
         StartButtonEnabled = false;
         StopButtonEnabled = false;
         try
@@ -509,7 +518,6 @@ public partial class HomePageViewModel : ViewModel, IDisposable
         {
             StartButtonEnabled = true;
             StopButtonEnabled = true;
-            Volatile.Write(ref _isStopping, 0);
         }
     }
 
@@ -545,8 +553,15 @@ public partial class HomePageViewModel : ViewModel, IDisposable
                 // 网页云原神模式：关闭桥接服务，释放 HTTP / WS 端口并广播关闭信号
                 if (TaskContext.Instance().IsWebCloud)
                 {
-                    BrowserBridgeServer.Instance.Stop();
-                    _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+                    try
+                    {
+                        BrowserBridgeServer.Instance.Stop();
+                        _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogWarning(e, "停止网页云原神桥接服务时发生异常");
+                    }
                 }
 
                 CompleteStop();
@@ -571,8 +586,15 @@ public partial class HomePageViewModel : ViewModel, IDisposable
 
         if (stopBridge)
         {
-            await Task.Run(BrowserBridgeServer.Instance.Stop);
-            _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+            try
+            {
+                await Task.Run(BrowserBridgeServer.Instance.Stop);
+                _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "停止网页云原神桥接服务时发生异常");
+            }
         }
 
         lock (this)

@@ -5,6 +5,7 @@ using OpenCvSharp;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
@@ -51,7 +52,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private readonly object _frameLock = new();
     private Mat? _latestFrame;
-    private DateTime _lastFrameTimeUtc = DateTime.MinValue;
+    private long _lastFrameTimestamp;
 
     private volatile WebSocket? _controlSocket;
     private volatile WebSocket? _frameSocket;
@@ -163,9 +164,9 @@ public sealed class BrowserBridgeServer : IDisposable
         {
             lock (_frameLock)
             {
-                return _lastFrameTimeUtc == DateTime.MinValue
+                return _lastFrameTimestamp == 0
                     ? TimeSpan.MaxValue
-                    : DateTime.UtcNow - _lastFrameTimeUtc;
+                    : Stopwatch.GetElapsedTime(_lastFrameTimestamp);
             }
         }
     }
@@ -560,6 +561,7 @@ public sealed class BrowserBridgeServer : IDisposable
                     if (ReferenceEquals(_frameSocket, ws))
                     {
                         _frameSocket = null;
+                        ClearLatestFrame();
                     }
 
                     if (_controlSocket == null && _frameSocket == null)
@@ -688,7 +690,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
                 _latestFrame?.Dispose();
                 _latestFrame = mat;
-                _lastFrameTimeUtc = DateTime.UtcNow;
+                _lastFrameTimestamp = Stopwatch.GetTimestamp();
                 _hasReceivedFrameInSession = true;
                 mat = null;
             }
@@ -903,6 +905,7 @@ public sealed class BrowserBridgeServer : IDisposable
                 }
                 else
                 {
+                    ClearLatestFrame();
                     _frameSocket = ws;
                 }
             }
@@ -1024,14 +1027,24 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private bool IsFrameFreshUnsafe()
     {
-        if (_latestFrame == null || _lastFrameTimeUtc == DateTime.MinValue)
+        if (_latestFrame == null || _lastFrameTimestamp == 0)
         {
             return false;
         }
 
         var targetFps = Math.Max(1, _sessionTargetFps);
         var maxAge = TimeSpan.FromSeconds(Math.Max(2d, 3d / targetFps));
-        return DateTime.UtcNow - _lastFrameTimeUtc <= maxAge;
+        return Stopwatch.GetElapsedTime(_lastFrameTimestamp) <= maxAge;
+    }
+
+    private void ClearLatestFrame()
+    {
+        lock (_frameLock)
+        {
+            _latestFrame?.Dispose();
+            _latestFrame = null;
+            _lastFrameTimestamp = 0;
+        }
     }
 
     /// <summary>
@@ -1184,12 +1197,7 @@ public sealed class BrowserBridgeServer : IDisposable
         CaptureState = "Disconnected";
         LastFps = null;
         _hasReceivedFrameInSession = false;
-        lock (_frameLock)
-        {
-            _latestFrame?.Dispose();
-            _latestFrame = null;
-            _lastFrameTimeUtc = DateTime.MinValue;
-        }
+        ClearLatestFrame();
     }
 
     public void Dispose()

@@ -446,8 +446,11 @@ namespace BetterGenshinImpact.ViewModel
                 {
                     nint targetHWnd = TaskContext.Instance().GameHandle;
                     User32.GetWindowThreadProcessId(targetHWnd, out var pid);
-                    if (targetHWnd != IntPtr.Zero && pid != 0
-                        && Interlocked.CompareExchange(ref _fpsStarted, 1, 0) == 0)
+                    if (targetHWnd == IntPtr.Zero || pid == 0)
+                    {
+                        _logger.LogDebug("未获取到原神窗口句柄，跳过 FPS 采样");
+                    }
+                    else if (Interlocked.CompareExchange(ref _fpsStarted, 1, 0) == 0)
                     {
                         // FPS 由 PresentMon 长任务持续采样，只有用户勾选游戏帧率时才启动一次，避免无意义后台采样。
                         _ = Task.Run(async () =>
@@ -469,10 +472,6 @@ namespace BetterGenshinImpact.ViewModel
                                 Volatile.Write(ref _fpsStarted, 0);
                             }
                         });
-                    }
-                    else
-                    {
-                        _logger.LogDebug("未获取到原神窗口句柄，跳过 FPS 采样");
                     }
                 }
             }
