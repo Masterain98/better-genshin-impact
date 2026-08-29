@@ -1287,7 +1287,7 @@ public sealed class BrowserBridgeServer : IDisposable
             var generation = Volatile.Read(ref _sessionGeneration);
             if (ws == null || ws.State != WebSocketState.Open || string.IsNullOrWhiteSpace(sessionId))
             {
-                throw new WebInputException("网页桥接控制通道未连接，无法执行地图拖拽");
+                throw new WebInputException($"网页桥接控制通道未连接，无法执行输入：{type}");
             }
 
             var sequence = ++_controlSequence;
@@ -1342,7 +1342,7 @@ public sealed class BrowserBridgeServer : IDisposable
         {
             await CancelInputBestEffortAsync(key.Sequence, key.SessionId).ConfigureAwait(false);
             throw new WebInputException(
-                $"网页输入执行确认超时（sequence={key.Sequence}）；插件可能过旧或拖拽执行失败",
+                $"网页输入执行确认超时（type={type}, sequence={key.Sequence}）",
                 sequence: key.Sequence,
                 innerException: e);
         }
@@ -1459,6 +1459,44 @@ public sealed class BrowserBridgeServer : IDisposable
     /// 仅在 <see cref="EnsureStarted"/> 之后有效；停止后变为已取消状态。
     /// </summary>
     public CancellationToken SessionToken => _sessionToken;
+
+    public bool SupportsControlCapability(string capability) =>
+        !string.IsNullOrWhiteSpace(capability) && _controlCapabilities.ContainsKey(capability);
+
+    public uint LatestFrameSequence
+    {
+        get
+        {
+            lock (_frameLock)
+            {
+                return _latestCompressedFrame?.Sequence ?? 0;
+            }
+        }
+    }
+
+    public async Task<bool> WaitForFrameAfterAsync(
+        uint sequence,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _sessionToken);
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < timeout)
+        {
+            linkedCts.Token.ThrowIfCancellationRequested();
+            lock (_frameLock)
+            {
+                if (_latestCompressedFrame is { } frame && frame.Sequence != sequence && IsFrameFreshUnsafe())
+                {
+                    return true;
+                }
+            }
+
+            await Task.Delay(10, linkedCts.Token).ConfigureAwait(false);
+        }
+
+        return false;
+    }
 
     public void Stop()
     {

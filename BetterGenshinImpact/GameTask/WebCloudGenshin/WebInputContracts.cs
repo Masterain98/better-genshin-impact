@@ -1,9 +1,19 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
+
+internal static class WebInputCapabilities
+{
+    public const string ForegroundRelativeInputV1 = "foreground_relative_input_v1";
+
+    public static bool SupportsForegroundRelativeInput(IEnumerable<string> capabilities) =>
+        capabilities.Any(value => string.Equals(value, ForegroundRelativeInputV1, StringComparison.Ordinal));
+}
 
 public readonly record struct WebInputPoint(double X, double Y);
 
@@ -21,7 +31,19 @@ public sealed record WebInputAcknowledgement(
     int? ViewportRevision,
     double? FinalX,
     double? FinalY,
-    string? Error);
+    string? Error,
+    string? DeliveryMode = null,
+    string? TargetFrameId = null,
+    string? TargetSource = null,
+    bool? DocumentFocused = null,
+    string? VisibilityState = null,
+    bool? PointerLocked = null,
+    double? RequestedDeltaX = null,
+    double? RequestedDeltaY = null,
+    double? ObservedDeltaX = null,
+    double? ObservedDeltaY = null,
+    double? AnchorX = null,
+    double? AnchorY = null);
 
 /// <summary>
 /// 网页桥接输入无法确认完成。此类输入可能已经部分执行，因此调用方不得自动重试。
@@ -130,7 +152,19 @@ internal static class WebInputAcknowledgementParser
                 : null,
             GetDouble(root, "finalX"),
             GetDouble(root, "finalY"),
-            GetString(root, "error"));
+            GetString(root, "error"),
+            GetString(root, "deliveryMode"),
+            GetString(root, "targetFrameId"),
+            GetString(root, "targetSource"),
+            GetBoolean(root, "documentFocused"),
+            GetString(root, "visibilityState"),
+            GetBoolean(root, "pointerLocked"),
+            GetDouble(root, "requestedDeltaX"),
+            GetDouble(root, "requestedDeltaY"),
+            GetDouble(root, "observedDeltaX"),
+            GetDouble(root, "observedDeltaY"),
+            GetDouble(root, "anchorX"),
+            GetDouble(root, "anchorY"));
         return true;
     }
 
@@ -142,6 +176,11 @@ internal static class WebInputAcknowledgementParser
     private static double? GetDouble(JsonElement root, string propertyName) =>
         root.TryGetProperty(propertyName, out var element) && element.ValueKind == JsonValueKind.Number && element.TryGetDouble(out var value)
             ? value
+            : null;
+
+    private static bool? GetBoolean(JsonElement root, string propertyName) =>
+        root.TryGetProperty(propertyName, out var element) && element.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? element.GetBoolean()
             : null;
 
 }

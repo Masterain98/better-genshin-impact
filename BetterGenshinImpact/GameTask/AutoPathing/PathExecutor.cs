@@ -898,7 +898,7 @@ public partial class PathExecutor
             // 旋转视角
             targetOrientation = Navigation.GetTargetOrientation(waypoint, position);
             //执行旋转
-            var diff = _rotateTask.RotateToApproach(targetOrientation, screen);
+            var diff = await _rotateTask.RotateToApproachAsync(targetOrientation, screen);
             // 进入MoveTo超过2秒且至少5帧后才启用旋转纠正（绕过起步阶段的抖动）
             if ((DateTime.UtcNow - moveToStartTime).TotalSeconds > 2 && num >= 5)
             {
