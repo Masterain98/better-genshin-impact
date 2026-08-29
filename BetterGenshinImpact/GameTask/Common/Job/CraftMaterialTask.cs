@@ -92,7 +92,7 @@ public class CraftMaterialTask
     private static readonly Lazy<Dictionary<string, string>> MaterialTypes = new(LoadMaterialTypes);
 
     private readonly ILogger<CraftMaterialTask> _logger = App.GetLogger<CraftMaterialTask>();
-    private readonly InputSimulator _input = Simulation.SendInput;
+    private readonly IInputSimulator _input = Simulation.SendInput;
     private readonly string _materialName;
     private readonly int _targetQuantity;
     private readonly string? _materialType;

@@ -42,6 +42,7 @@ using Wpf.Ui.Violeta.Controls;
 // Wine 平台适配
 using BetterGenshinImpact.Platform.Wine;
 using BetterGenshinImpact.Service.Tavern;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 
 namespace BetterGenshinImpact;
 
@@ -94,6 +95,9 @@ public partial class App : Application
                     loggerConfiguration.WriteTo.RichTextBox(richTextBox, LogEventLevel.Information,
                         "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}");
                 }
+
+                // 网页云原神控制台：将日志转发到网页控制台（仅网页云模式且桥接服务运行时才有客户端）
+                loggerConfiguration.WriteTo.Sink(new WebConsoleSink(), LogEventLevel.Debug);
 
                 Log.Logger = loggerConfiguration.CreateLogger();
                 services.AddSingleton<IMissingTranslationReporter, SupabaseMissingTranslationReporter>();

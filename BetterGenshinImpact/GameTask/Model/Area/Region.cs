@@ -95,6 +95,12 @@ public class Region : IDisposable
     /// </summary>
     public void BackgroundClick()
     {
+        if (TaskContext.Instance().IsWebCloud)
+        {
+            Click();
+            return;
+        }
+
         User32.GetCursorPos(out var p);
         this.Move();  // 必须移动实际鼠标
         TaskContext.Instance().PostMessageSimulator.LeftButtonClickBackground();

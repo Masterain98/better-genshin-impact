@@ -3,6 +3,7 @@ using BetterGenshinImpact.Core.Monitor;
 using BetterGenshinImpact.Core.Recognition.ONNX;
 using BetterGenshinImpact.Core.Script;
 using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using BetterGenshinImpact.GameTask.AutoFishing;
 using BetterGenshinImpact.Genshin.Paths;
 using BetterGenshinImpact.Helpers;
@@ -35,6 +36,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -53,9 +56,24 @@ namespace BetterGenshinImpact.ViewModel.Pages;
 public partial class HomePageViewModel : ViewModel, IDisposable
 {
     private bool _disposed;
+    private readonly object _stopTaskLock = new();
+    private Task? _stopTask;
     [ObservableProperty] private IEnumerable<EnumItem<CaptureModes>> _modeNames = EnumExtensions.ToEnumItems<CaptureModes>();
 
     [ObservableProperty] private string? _selectedMode = CaptureModes.BitBlt.ToString();
+
+    /// <summary>
+    /// 桥接监听地址候选：本机(127.0.0.1)、全部网卡(0.0.0.0) 以及各活跃网卡的真实 IPv4。
+    /// Display 为可读描述，Value 为实际填入配置的监听地址。
+    /// </summary>
+    [ObservableProperty]
+    private IReadOnlyList<ListenAddressItem> _listenAddressOptions = new List<ListenAddressItem>();
+
+    /// <summary>
+    /// 当前截图模式是否为 Chromium 桥接插件模式，用于决定是否显示桥接监听地址/端口设置。
+    /// </summary>
+    [ObservableProperty]
+    private bool _isBridgeMode;
 
     [ObservableProperty] private bool _taskDispatcherEnabled = false;
 
@@ -64,6 +82,13 @@ public partial class HomePageViewModel : ViewModel, IDisposable
 
     [ObservableProperty] [NotifyCanExecuteChangedFor(nameof(StopTriggerCommand))]
     private bool _stopButtonEnabled = true;
+
+    /// <summary>
+    /// 网页云原神模式下，BGI 已启动且桥接服务运行中时为真，用于显示网页控制台入口。
+    /// </summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(OpenWebConsoleCommand))]
+    private bool _webConsoleVisible;
 
     public AllConfig Config { get; set; }
 
@@ -118,6 +143,9 @@ public partial class HomePageViewModel : ViewModel, IDisposable
                 .ToArray();
         }
 
+        LoadListenAddressOptions();
+        IsBridgeMode = Config.CaptureMode == CaptureModes.WebCloudGenshin.ToString();
+
         WeakReferenceMessenger.Default.Register<PropertyChangedMessage<object>>(this, (sender, msg) =>
         {
             if (msg.PropertyName == "Close")
@@ -128,7 +156,7 @@ public partial class HomePageViewModel : ViewModel, IDisposable
             {
                 if (_taskDispatcherEnabled)
                 {
-                    OnStopTrigger();
+                    _ = OnStopTrigger();
                 }
                 else
                 {
@@ -144,6 +172,63 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private void OpenChildSessionWindow()
     {
         _childSessionService.ShowWindow();
+    }
+
+    /// <summary>
+    /// 桥接监听地址下拉项：Display 为可读描述，Value 为实际写入配置的监听地址。
+    /// </summary>
+    public sealed record ListenAddressItem(string Display, string Value);
+
+    /// <summary>
+    /// 构建监听地址候选：本机(127.0.0.1)、全部网卡(0.0.0.0)，以及本机所有
+    /// 处于活动状态、非回环网卡的 IPv4 地址（显示形如「网卡名 (192.168.1.10)」）。
+    /// </summary>
+    private void LoadListenAddressOptions()
+    {
+        var options = new List<ListenAddressItem>
+        {
+            new("本机 (127.0.0.1)", "127.0.0.1"),
+            new("全部网卡 (0.0.0.0)", "0.0.0.0"),
+        };
+
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var uip in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uip.Address.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        continue;
+                    }
+
+                    // 跳过 169.254.x.x 等 APIPA 链路本地地址，通常不可用
+                    var addressBytes = uip.Address.GetAddressBytes();
+                    if (IPAddress.IsLoopback(uip.Address) || (addressBytes[0] == 169 && addressBytes[1] == 254))
+                    {
+                        continue;
+                    }
+
+                    options.Add(new ListenAddressItem($"{nic.Name} ({uip.Address})", uip.Address.ToString()));
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "枚举本机网卡地址失败，仅保留本机/全部网卡选项");
+        }
+
+        ListenAddressOptions = options;
     }
 
     [RelayCommand]
@@ -178,7 +263,7 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private void OnClosed()
     {
         CancelBannerDownload();
-        OnStopTrigger();
+        Stop();
         // 等待任务结束
         _maskWindow?.Close();
     }
@@ -202,11 +287,13 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     [RelayCommand]
     private async Task OnCaptureModeDropDownChanged()
     {
+        IsBridgeMode = Config.CaptureMode == CaptureModes.WebCloudGenshin.ToString();
+
         // 启动的情况下重启
         if (TaskDispatcherEnabled)
         {
             _logger.LogInformation("► 切换捕获模式至[{Mode}]，截图器自动重启...", Config.CaptureMode);
-            OnStopTrigger();
+            await OnStopTrigger();
             await OnStartTriggerAsync();
         }
     }
@@ -219,6 +306,12 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     [RelayCommand]
     private void OnStartCaptureTest()
     {
+        if (Config.CaptureMode.ToCaptureMode() == CaptureModes.WebCloudGenshin)
+        {
+            ThemedMessageBox.Error("网页云原神模式无需选取窗口，请直接点击「启动」");
+            return;
+        }
+
         var picker = new PickerWindow(true);
 
         if (picker.PickCaptureTarget(new WindowInteropHelper(UIDispatcherHelper.MainWindow).Handle, out var hWnd))
@@ -268,6 +361,37 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     [RelayCommand(CanExecute = nameof(CanStartTrigger))]
     public async Task OnStartTriggerAsync()
     {
+        // Chromium 桥接插件模式无需查找/启动原神窗口，但需监听本地端口与 Chrome 扩展通信，先征询用户同意
+        if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
+        {
+            var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+            var localHost = cfg.ListenAddress == "0.0.0.0" ? "127.0.0.1" : cfg.ListenAddress;
+            var tokenQuery = string.IsNullOrEmpty(cfg.Token) ? string.Empty : $"?token={Uri.EscapeDataString(cfg.Token)}";
+            var lanEndpoints = ListenAddressOptions.Select(x => x.Value)
+                .Where(x => x != "127.0.0.1" && x != "0.0.0.0")
+                .Select(x => $"http://{x}:{cfg.Port}")
+                .ToArray();
+            var remoteAddressHint = cfg.ListenAddress == "0.0.0.0" && lanEndpoints.Length > 0
+                ? $"\n  局域网地址：{string.Join("、", lanEndpoints)}"
+                : string.Empty;
+            var confirmed = await ThemedMessageBox.QuestionAsync(
+                $"Chromium 桥接插件模式需要监听端口，以便与 Chrome 扩展建立桥接（接收画面 / 下发输入）：\n\n" +
+                $"  监听地址：{cfg.ListenAddress}\n" +
+                $"  本机桥接地址：http://{localHost}:{cfg.Port}\n" +
+                $"  本机网页控制台：http://{localHost}:{cfg.Port}/console{tokenQuery}{remoteAddressHint}\n\n" +
+                "点击「是」将开放该端口并启动；点击「否」取消启动。\n" +
+                "（监听全部网卡/具体 IP 时若启动失败，请以管理员身份运行或预先注册 netsh http urlacl）",
+                "Chromium 桥接插件 - 端口监听确认");
+            if (confirmed != System.Windows.MessageBoxResult.Yes)
+            {
+                _logger.LogInformation("用户取消了 Chromium 桥接插件模式的启动（端口监听未开启）");
+                return;
+            }
+
+            Start(IntPtr.Zero);
+            return;
+        }
+
         await DisableGenshinHdrIfNeededAsync();
 
         var hWnd = SystemControl.FindGenshinImpactHandle();
@@ -345,6 +469,10 @@ public partial class HomePageViewModel : ViewModel, IDisposable
                 App.GetService<CustomHtmlMaskService>()?.ShowIfEnabled();
                 _mouseKeyMonitor.Subscribe(hWnd);
                 TaskDispatcherEnabled = true;
+                if (GetCaptureMode() == CaptureModes.WebCloudGenshin)
+                {
+                    WebConsoleVisible = true;
+                }
             }
         }
     }
@@ -365,9 +493,51 @@ public partial class HomePageViewModel : ViewModel, IDisposable
     private bool CanStopTrigger() => StopButtonEnabled;
 
     [RelayCommand(CanExecute = nameof(CanStopTrigger))]
-    private void OnStopTrigger()
+    private Task OnStopTrigger()
     {
-        Stop();
+        lock (_stopTaskLock)
+        {
+            if (_stopTask is not { IsCompleted: false })
+            {
+                _stopTask = StopWithUiStateAsync();
+            }
+
+            return _stopTask;
+        }
+    }
+
+    private async Task StopWithUiStateAsync()
+    {
+        StartButtonEnabled = false;
+        StopButtonEnabled = false;
+        try
+        {
+            await StopAsync();
+        }
+        finally
+        {
+            StartButtonEnabled = true;
+            StopButtonEnabled = true;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenWebConsole()
+    {
+        var cfg = TaskContext.Instance().Config.BrowserBridgeConfig;
+        var host = cfg.ListenAddress == "0.0.0.0" ? "127.0.0.1" : cfg.ListenAddress;
+        var tokenQuery = string.IsNullOrEmpty(cfg.Token) ? string.Empty : $"?token={Uri.EscapeDataString(cfg.Token)}";
+        var consoleAddress = $"http://{host}:{cfg.Port}/console";
+        var url = $"{consoleAddress}{tokenQuery}";
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            _logger.LogInformation("已在浏览器打开网页控制台：{Url}", consoleAddress);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "打开网页控制台失败：{Url}", consoleAddress);
+        }
     }
 
     private void Stop()
@@ -377,27 +547,86 @@ public partial class HomePageViewModel : ViewModel, IDisposable
             if (TaskDispatcherEnabled)
             {
                 CancellationContext.Instance.Cancel(); // 取消独立任务的运行
+
                 _taskDispatcher.Stop();
-                if (_maskWindow != null && _maskWindow.IsExist())
+
+                // 网页云原神模式：关闭桥接服务，释放 HTTP / WS 端口并广播关闭信号
+                if (TaskContext.Instance().IsWebCloud)
                 {
-                    _maskWindow?.Hide();
-                }
-                else
-                {
-                    _maskWindow?.Close();
-                    _maskWindow = null;
+                    try
+                    {
+                        BrowserBridgeServer.Instance.Stop();
+                        _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogWarning(e, "停止网页云原神桥接服务时发生异常");
+                    }
                 }
 
-                TaskDispatcherEnabled = false;
-                _mouseKeyMonitor.Unsubscribe();
-                TaskContext.Instance().IsInitialized = false;
+                CompleteStop();
             }
         }
     }
 
+    private async Task StopAsync()
+    {
+        bool stopBridge;
+        lock (this)
+        {
+            if (!TaskDispatcherEnabled)
+            {
+                return;
+            }
+
+            CancellationContext.Instance.Cancel();
+            _taskDispatcher.Stop();
+            stopBridge = TaskContext.Instance().IsWebCloud;
+        }
+
+        if (stopBridge)
+        {
+            try
+            {
+                await Task.Run(BrowserBridgeServer.Instance.Stop);
+                _logger.LogInformation("► 网页云原神桥接服务已停止，端口已释放");
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "停止网页云原神桥接服务时发生异常");
+            }
+        }
+
+        lock (this)
+        {
+            if (TaskDispatcherEnabled)
+            {
+                CompleteStop();
+            }
+        }
+    }
+
+    private void CompleteStop()
+    {
+        if (_maskWindow != null && _maskWindow.IsExist())
+        {
+            _maskWindow.Hide();
+        }
+        else
+        {
+            _maskWindow?.Close();
+            _maskWindow = null;
+        }
+
+        TaskDispatcherEnabled = false;
+        WebConsoleVisible = false;
+        _mouseKeyMonitor.Unsubscribe();
+        TaskContext.Instance().IsInitialized = false;
+    }
+
     private void OnUiTaskStopTick(object? sender, EventArgs e)
     {
-        UIDispatcherHelper.Invoke(Stop);
+        UIDispatcherHelper.Invoke(() => _ = OnStopTrigger());
     }
 
     private void OnUiTaskStartTick(object? sender, EventArgs e)
