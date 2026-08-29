@@ -2,7 +2,7 @@
 
 	<PropertyGroup>
 		<AssemblyName>BetterGI</AssemblyName>
-		<Version>0.63.2-alpha.4</Version>
+		<Version>0.63.2</Version>
 		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 		<OutputType>WinExe</OutputType>
 		<TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
@@ -35,6 +35,12 @@
 		<Resource Include="Resources\Images\*.png" />
 		<Resource Include="Resources\Images\*.ico" />
 		<Resource Include="Resources\Fonts\*.ttf" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<EmbeddedResource Include="GameTask\WebCloudGenshin\WebConsole\console.html" />
+		<EmbeddedResource Include="GameTask\WebCloudGenshin\WebConsole\console.css" />
+		<EmbeddedResource Include="GameTask\WebCloudGenshin\WebConsole\console.js" />
 	</ItemGroup>
 
 	<ItemGroup>

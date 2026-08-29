@@ -14,6 +14,11 @@ public sealed class WebConsoleSink : ILogEventSink
     {
         try
         {
+            if (logEvent.Level == LogEventLevel.Debug && !WebInputTrace.IsEnabled)
+            {
+                return;
+            }
+
             var source = string.Empty;
             if (logEvent.Properties.TryGetValue("SourceContext", out var sc) && sc is ScalarValue sv && sv.Value is string s)
             {

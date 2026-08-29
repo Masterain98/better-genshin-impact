@@ -53,6 +53,7 @@ public sealed class BrowserBridgeServer : IDisposable
     private readonly object _frameLock = new();
     private Mat? _latestFrame;
     private long _lastFrameTimestamp;
+    private CompressedFrameSnapshot? _latestCompressedFrame;
 
     private volatile WebSocket? _controlSocket;
     private volatile WebSocket? _frameSocket;
@@ -61,8 +62,26 @@ public sealed class BrowserBridgeServer : IDisposable
     private readonly ConditionalWeakTable<WebSocket, SerializedSocketSender> _socketSenders = new();
     private readonly ConcurrentDictionary<WebSocket, byte> _clientSockets = new();
     private readonly ConcurrentDictionary<int, Task> _clientTasks = new();
+    private readonly PendingWebInputRegistry _pendingInputs = new();
+    private readonly ConcurrentDictionary<PendingWebInputKey, string> _issuedInputs = new();
+    private readonly ConcurrentQueue<PendingWebInputKey> _issuedInputOrder = new();
+    private readonly ConcurrentDictionary<string, byte> _controlCapabilities = new(StringComparer.Ordinal);
     private int _nextClientTaskId;
     private int _controlSequence;
+    private int _viewportRevision;
+    private string _extensionVersion = string.Empty;
+    private bool _exclusiveControlEnabled;
+    private long _exclusiveLeaseRemainingMs;
+    private long _blockedInputCount;
+
+    private sealed record CompressedFrameSnapshot(
+        byte[] Payload,
+        string MimeType,
+        uint Sequence,
+        int Width,
+        int Height,
+        double CaptureTimestamp,
+        long ReceivedTimestamp);
 
     private sealed record BridgeClientState(
         string Channel,
@@ -135,6 +154,8 @@ public sealed class BrowserBridgeServer : IDisposable
     public bool IsRunning => _listener?.IsListening == true;
 
     public bool HasReceivedFrameInSession => _hasReceivedFrameInSession;
+
+    public int ViewportRevision => Volatile.Read(ref _viewportRevision);
 
     public bool HasFrame
     {
@@ -322,6 +343,21 @@ public sealed class BrowserBridgeServer : IDisposable
                     ctx.Response.Close();
                 }
             }
+            else if (ctx.Request.HttpMethod == "GET" && path.StartsWith("/console/assets/", StringComparison.OrdinalIgnoreCase))
+            {
+                await ServeConsoleAssetAsync(ctx, path, ct);
+            }
+            else if (ctx.Request.HttpMethod == "GET" && path.Equals("/console/frame", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsConsoleAuthorized(ctx.Request))
+                {
+                    ctx.Response.StatusCode = (int)HttpStatusCode.Unauthorized;
+                    ctx.Response.Close();
+                    continue;
+                }
+
+                await ServeConsoleFrameAsync(ctx, ct);
+            }
             else if (ctx.Request.HttpMethod == "GET" && IsConsolePageRequest(path))
             {
                 if (!IsConsoleAuthorized(ctx.Request))
@@ -427,6 +463,7 @@ public sealed class BrowserBridgeServer : IDisposable
         try
         {
             await WebConsoleHub.Instance.SendHistoryAsync(ws, ct);
+            await WebConsoleHub.Instance.SendAsync(ws, BuildConsoleStatus());
 
             var buffer = new byte[1024];
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
@@ -555,7 +592,11 @@ public sealed class BrowserBridgeServer : IDisposable
                 {
                     if (ReferenceEquals(_controlSocket, ws))
                     {
+                        FailPendingInputs(clientState.Generation, clientState.SessionId, "桥接控制通道已断开");
                         _controlSocket = null;
+                        _controlCapabilities.Clear();
+                        _extensionVersion = string.Empty;
+                        Volatile.Write(ref _viewportRevision, 0);
                     }
 
                     if (ReferenceEquals(_frameSocket, ws))
@@ -641,6 +682,10 @@ public sealed class BrowserBridgeServer : IDisposable
         }
 
         byte codec = data[6];
+        uint frameSequence = BitConverter.ToUInt32(data, 8);
+        double captureTimestamp = BitConverter.ToDouble(data, 12);
+        int sourceWidth = BitConverter.ToUInt16(data, 20);
+        int sourceHeight = BitConverter.ToUInt16(data, 22);
         var payload = new byte[payloadLen];
         Array.Copy(data, payloadStart, payload, 0, payloadLen);
 
@@ -691,6 +736,14 @@ public sealed class BrowserBridgeServer : IDisposable
                 _latestFrame?.Dispose();
                 _latestFrame = mat;
                 _lastFrameTimestamp = Stopwatch.GetTimestamp();
+                _latestCompressedFrame = new CompressedFrameSnapshot(
+                    payload,
+                    codec == 0 ? "image/jpeg" : "image/webp",
+                    frameSequence,
+                    sourceWidth,
+                    sourceHeight,
+                    captureTimestamp,
+                    _lastFrameTimestamp);
                 _hasReceivedFrameInSession = true;
                 mat = null;
             }
@@ -755,9 +808,18 @@ public sealed class BrowserBridgeServer : IDisposable
 
                         if (root.TryGetProperty("fps", out var f) && f.ValueKind == JsonValueKind.Number)
                         {
+                            var previousFps = LastFps;
                             LastFps = f.GetDouble();
+                            if (previousFps is null or <= 0 && LastFps > 0)
+                            {
+                                _logger.LogInformation(
+                                    "网页云原神画面帧已开始传输：Fps={Fps:F0}",
+                                    LastFps);
+                            }
                         }
                     }
+
+                    _ = WebConsoleHub.Instance.BroadcastAsync(BuildConsoleStatus());
 
                     break;
                 case "viewport_changed":
@@ -776,9 +838,49 @@ public sealed class BrowserBridgeServer : IDisposable
                         }
                     }
 
+                    if (root.TryGetProperty("viewportRevision", out var vpRevision) && vpRevision.TryGetInt32(out var revision))
+                    {
+                        Volatile.Write(ref _viewportRevision, revision);
+                    }
+
+                    break;
+                case "input_status":
+                    if (clientState.Channel != "control")
+                    {
+                        return;
+                    }
+
+                    CompletePendingInput(root, clientState);
                     break;
                 case "heartbeat":
                     // 扩展主动心跳；BetterGI 侧可在此更新活跃度，当前无需回复。
+                    if (clientState.Channel == "control" &&
+                        root.TryGetProperty("viewportRevision", out var heartbeatRevision) &&
+                        heartbeatRevision.TryGetInt32(out var heartbeatRevisionValue))
+                    {
+                        Volatile.Write(ref _viewportRevision, heartbeatRevisionValue);
+                    }
+                    if (clientState.Channel == "control")
+                    {
+                        lock (_sessionLock)
+                        {
+                            _exclusiveControlEnabled = root.TryGetProperty("exclusiveControlEnabled", out var exclusive) && exclusive.ValueKind == JsonValueKind.True;
+                            _exclusiveLeaseRemainingMs = root.TryGetProperty("exclusiveLeaseRemainingMs", out var lease) && lease.TryGetInt64(out var leaseValue) ? leaseValue : 0;
+                            _blockedInputCount = root.TryGetProperty("blockedInputCount", out var blocked) && blocked.TryGetInt64(out var blockedValue) ? blockedValue : 0;
+                        }
+
+                        _ = WebConsoleHub.Instance.BroadcastAsync(BuildConsoleStatus());
+                    }
+                    break;
+                case "video_stalled":
+                    CaptureState = "video_stalled";
+                    _ = WebConsoleHub.Instance.BroadcastAsync(BuildConsoleStatus());
+                    break;
+                case "tab_status":
+                    // 页面可见性状态仅用于基础诊断，当前无需保存。
+                    break;
+                case "release_all_ack":
+                    // release_all 是幂等的尽力而为清理，当前无需建立独立等待项。
                     break;
                 case "debugger_detached":
                     _logger.LogWarning("桥接报告 debugger_detached：{Reason}",
@@ -792,8 +894,21 @@ public sealed class BrowserBridgeServer : IDisposable
                     }
                     break;
                 case "session_error":
-                    _logger.LogWarning("桥接报告 session_error：{Error}",
-                        root.TryGetProperty("error", out var e) ? e.GetString() : string.Empty);
+                    var error = root.TryGetProperty("error", out var e) ? e.GetString() : string.Empty;
+                    _logger.LogWarning("桥接报告 session_error：{Error}", error);
+                    if (root.TryGetProperty("failedSequence", out var failedSequence) && failedSequence.TryGetInt32(out var failedSequenceValue))
+                    {
+                        CompletePendingInput(
+                            clientState,
+                            new WebInputAcknowledgement(
+                                failedSequenceValue,
+                                WebInputStatus.Failed,
+                                root.TryGetProperty("inputType", out var inputType) ? inputType.GetString() ?? string.Empty : string.Empty,
+                                null,
+                                null,
+                                null,
+                                error));
+                    }
                     break;
                 default:
                     _logger.LogDebug("桥接收到未处理消息类型: {Type}", type);
@@ -801,6 +916,149 @@ public sealed class BrowserBridgeServer : IDisposable
             }
         }
     }
+
+    private void CompletePendingInput(JsonElement root, BridgeClientState clientState)
+    {
+        if (!WebInputAcknowledgementParser.TryParse(root, out var acknowledgement) || acknowledgement == null)
+        {
+            _logger.LogDebug("桥接 input_status 缺少有效 ackSequence，已忽略");
+            return;
+        }
+
+        CompletePendingInput(clientState, acknowledgement);
+    }
+
+    private void CompletePendingInput(BridgeClientState clientState, WebInputAcknowledgement acknowledgement)
+    {
+        var key = new PendingWebInputKey(clientState.Generation, clientState.SessionId, acknowledgement.Sequence);
+        var wasIssued = _issuedInputs.TryRemove(key, out _);
+        if (_pendingInputs.TryComplete(key, acknowledgement))
+        {
+            return;
+        }
+
+        if (wasIssued)
+        {
+            if (WebInputTrace.IsEnabled)
+            {
+                _logger.LogDebug(
+                    "网页输入回执：Sequence={Sequence}，Type={Type}，Status={Status}",
+                    acknowledgement.Sequence,
+                    acknowledgement.InputType,
+                    acknowledgement.Status);
+            }
+
+            return;
+        }
+
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug(
+                "桥接收到未知或过期输入回执：Sequence={Sequence}，Status={Status}",
+                acknowledgement.Sequence,
+                acknowledgement.Status);
+        }
+    }
+
+    private void RegisterIssuedInput(PendingWebInputKey key, string type)
+    {
+        _issuedInputs[key] = type;
+        _issuedInputOrder.Enqueue(key);
+        while (_issuedInputs.Count > 2048 && _issuedInputOrder.TryDequeue(out var expired))
+        {
+            _issuedInputs.TryRemove(expired, out _);
+        }
+    }
+
+    private object BuildConsoleStatus()
+    {
+        CompressedFrameSnapshot? frame;
+        double? frameAgeMs;
+        lock (_frameLock)
+        {
+            frame = _latestCompressedFrame;
+            frameAgeMs = frame == null ? null : Stopwatch.GetElapsedTime(frame.ReceivedTimestamp).TotalMilliseconds;
+        }
+
+        lock (_sessionLock)
+        {
+            return new
+            {
+                type = "bridge_status",
+                bgiVersion = typeof(BrowserBridgeServer).Assembly.GetName().Version?.ToString() ?? "0.63.2",
+                extensionVersion = _extensionVersion,
+                sessionId = SessionId,
+                captureState = CaptureState,
+                fps = LastFps,
+                frameConnected = FrameConnected,
+                controlConnected = ControlConnected,
+                inputState = ControlConnected ? "ready" : "not_ready",
+                frameSequence = frame?.Sequence,
+                frameWidth = frame?.Width,
+                frameHeight = frame?.Height,
+                frameAgeMs,
+                viewportRevision = ViewportRevision,
+                exclusiveControlEnabled = _exclusiveControlEnabled,
+                exclusiveLeaseRemainingMs = _exclusiveLeaseRemainingMs,
+                blockedInputCount = _blockedInputCount,
+            };
+        }
+    }
+
+    private static async Task ServeConsoleAssetAsync(HttpListenerContext ctx, string path, CancellationToken ct)
+    {
+        var fileName = path.EndsWith("console.css", StringComparison.OrdinalIgnoreCase)
+            ? "console.css"
+            : path.EndsWith("console.js", StringComparison.OrdinalIgnoreCase) ? "console.js" : null;
+        if (fileName == null)
+        {
+            ctx.Response.StatusCode = (int)HttpStatusCode.NotFound;
+            ctx.Response.Close();
+            return;
+        }
+
+        var bytes = WebConsolePage.ReadBytes(fileName);
+        ctx.Response.ContentType = fileName.EndsWith(".css", StringComparison.Ordinal)
+            ? "text/css; charset=utf-8"
+            : "text/javascript; charset=utf-8";
+        ctx.Response.Headers[HttpResponseHeader.CacheControl] = "no-cache";
+        ctx.Response.ContentLength64 = bytes.Length;
+        await ctx.Response.OutputStream.WriteAsync(bytes, ct);
+        ctx.Response.Close();
+    }
+
+    private async Task ServeConsoleFrameAsync(HttpListenerContext ctx, CancellationToken ct)
+    {
+        CompressedFrameSnapshot? frame;
+        long ageMs;
+        lock (_frameLock)
+        {
+            frame = IsFrameFreshUnsafe() ? _latestCompressedFrame : null;
+            ageMs = frame == null ? -1 : (long)Stopwatch.GetElapsedTime(frame.ReceivedTimestamp).TotalMilliseconds;
+        }
+
+        ctx.Response.Headers[HttpResponseHeader.CacheControl] = "no-store";
+        if (frame == null)
+        {
+            ctx.Response.StatusCode = (int)HttpStatusCode.ServiceUnavailable;
+            ctx.Response.Close();
+            return;
+        }
+
+        ctx.Response.ContentType = frame.MimeType;
+        ctx.Response.Headers["X-BGI-Frame-Sequence"] = frame.Sequence.ToString();
+        ctx.Response.Headers["X-BGI-Frame-Width"] = frame.Width.ToString();
+        ctx.Response.Headers["X-BGI-Frame-Height"] = frame.Height.ToString();
+        ctx.Response.Headers["X-BGI-Frame-Age-Ms"] = Math.Max(0, ageMs).ToString();
+        ctx.Response.ContentLength64 = frame.Payload.Length;
+        await ctx.Response.OutputStream.WriteAsync(frame.Payload, ct);
+        ctx.Response.Close();
+    }
+
+    private void FailPendingInputs(int generation, string sessionId, string message) =>
+        _pendingInputs.FailSession(generation, sessionId, message);
+
+    private void FailAllPendingInputs(string message) => _pendingInputs.FailAll(message);
 
     private async Task<BridgeClientState?> AuthenticateClientAsync(WebSocket ws, string text, int generation)
     {
@@ -826,6 +1084,20 @@ public sealed class BrowserBridgeServer : IDisposable
 
             var channel = root.TryGetProperty("channel", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
             var sessionId = root.TryGetProperty("sessionId", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : string.Empty;
+            var extensionVersion = root.TryGetProperty("extensionVersion", out var extensionVersionElement) && extensionVersionElement.ValueKind == JsonValueKind.String
+                ? extensionVersionElement.GetString() ?? string.Empty
+                : string.Empty;
+            var capabilities = new HashSet<string>(StringComparer.Ordinal);
+            if (root.TryGetProperty("capabilities", out var capabilitiesElement) && capabilitiesElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var capability in capabilitiesElement.EnumerateArray())
+                {
+                    if (capability.ValueKind == JsonValueKind.String && capability.GetString() is { Length: > 0 } value)
+                    {
+                        capabilities.Add(value);
+                    }
+                }
+            }
             if (channel is not ("control" or "frame") || string.IsNullOrWhiteSpace(sessionId))
             {
                 await ClosePolicyViolationAsync(ws, "HELLO_INVALID");
@@ -902,6 +1174,15 @@ public sealed class BrowserBridgeServer : IDisposable
                 {
                     _controlSocket = ws;
                     _controlSequence = 0;
+                    _issuedInputs.Clear();
+                    while (_issuedInputOrder.TryDequeue(out _)) { }
+                    Volatile.Write(ref _viewportRevision, 0);
+                    _extensionVersion = extensionVersion;
+                    _controlCapabilities.Clear();
+                    foreach (var capability in capabilities)
+                    {
+                        _controlCapabilities[capability] = 0;
+                    }
                 }
                 else
                 {
@@ -916,7 +1197,11 @@ public sealed class BrowserBridgeServer : IDisposable
                 return null;
             }
 
-            _logger.LogInformation("► 桥接握手成功：channel={Channel}, sessionId={SessionId}", channel, sessionId);
+            _logger.LogInformation(
+                "► 桥接握手成功：channel={Channel}, sessionId={SessionId}, extensionVersion={ExtensionVersion}",
+                channel,
+                sessionId,
+                extensionVersion);
             return clientState;
         }
     }
@@ -960,11 +1245,13 @@ public sealed class BrowserBridgeServer : IDisposable
     {
         lock (_controlEnqueueLock)
         {
+            var sequence = ++_controlSequence;
+            var sessionId = SessionId;
             var message = new Dictionary<string, object?>
             {
                 ["type"] = type,
-                ["sessionId"] = SessionId,
-                ["sequence"] = ++_controlSequence,
+                ["sessionId"] = sessionId,
+                ["sequence"] = sequence,
             };
 
             foreach (var (key, value) in extra)
@@ -972,8 +1259,127 @@ public sealed class BrowserBridgeServer : IDisposable
                 message[key] = value;
             }
 
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                RegisterIssuedInput(new PendingWebInputKey(Volatile.Read(ref _sessionGeneration), sessionId, sequence), type);
+            }
+
             return SendControlAsync(message);
         }
+    }
+
+    /// <summary>
+    /// 下发一条关键输入并等待扩展执行回执。sequence 在发送前注册，避免快速回执丢失。
+    /// </summary>
+    public async Task<WebInputAcknowledgement> SendControlAndWaitForAckAsync(
+        string type,
+        Dictionary<string, object?> extra,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        PendingWebInputKey key;
+        TaskCompletionSource<WebInputAcknowledgement> completion;
+        Task sendTask;
+        lock (_controlEnqueueLock)
+        {
+            var ws = _controlSocket;
+            var sessionId = SessionId;
+            var generation = Volatile.Read(ref _sessionGeneration);
+            if (ws == null || ws.State != WebSocketState.Open || string.IsNullOrWhiteSpace(sessionId))
+            {
+                throw new WebInputException("网页桥接控制通道未连接，无法执行地图拖拽");
+            }
+
+            var sequence = ++_controlSequence;
+            key = new PendingWebInputKey(generation, sessionId, sequence);
+            RegisterIssuedInput(key, type);
+            try
+            {
+                completion = _pendingInputs.Register(key);
+            }
+            catch (InvalidOperationException e)
+            {
+                throw new WebInputException($"网页输入序号注册冲突：{sequence}", sequence: sequence, innerException: e);
+            }
+
+            var message = new Dictionary<string, object?>
+            {
+                ["type"] = type,
+                ["sessionId"] = sessionId,
+                ["sequence"] = sequence,
+            };
+            foreach (var (property, value) in extra)
+            {
+                message[property] = value;
+            }
+
+            sendTask = SendJsonAsync(ws, message);
+            if (WebInputTrace.IsEnabled)
+            {
+                _logger.LogDebug(
+                    "网页关键输入下发：Type={Type}，Sequence={Sequence}，ViewportRevision={ViewportRevision}，TimeoutMs={TimeoutMs}",
+                    type,
+                    sequence,
+                    extra.TryGetValue("viewportRevision", out var revision) ? revision : null,
+                    timeout.TotalMilliseconds);
+            }
+        }
+
+        try
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _sessionToken);
+            var stopwatch = Stopwatch.StartNew();
+            await sendTask.WaitAsync(timeout, linkedCts.Token).ConfigureAwait(false);
+            var remaining = timeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException();
+            }
+
+            return await completion.Task.WaitAsync(remaining, linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException e)
+        {
+            await CancelInputBestEffortAsync(key.Sequence, key.SessionId).ConfigureAwait(false);
+            throw new WebInputException(
+                $"网页输入执行确认超时（sequence={key.Sequence}）；插件可能过旧或拖拽执行失败",
+                sequence: key.Sequence,
+                innerException: e);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await CancelInputBestEffortAsync(key.Sequence, key.SessionId).ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException e)
+        {
+            await CancelInputBestEffortAsync(key.Sequence, key.SessionId).ConfigureAwait(false);
+            throw new WebInputException("网页桥接会话在输入完成前已结束", sequence: key.Sequence, innerException: e);
+        }
+        finally
+        {
+            _pendingInputs.Remove(key);
+        }
+    }
+
+    private Task CancelInputBestEffortAsync(int sequence, string sessionId)
+    {
+        if (_controlCapabilities.ContainsKey("input_cancel"))
+        {
+            return SendControlAsync(new Dictionary<string, object?>
+            {
+                ["type"] = "cancel_input",
+                ["sessionId"] = sessionId,
+                ["targetSequence"] = sequence,
+            });
+        }
+
+        return SendControlAsync(new Dictionary<string, object?>
+        {
+            ["type"] = "release_all",
+            ["sessionId"] = sessionId,
+            ["reason"] = "critical_input_cancelled",
+        });
     }
 
     private Task SendJsonAsync(WebSocket ws, object message)
@@ -1043,6 +1449,7 @@ public sealed class BrowserBridgeServer : IDisposable
         {
             _latestFrame?.Dispose();
             _latestFrame = null;
+            _latestCompressedFrame = null;
             _lastFrameTimestamp = 0;
         }
     }
@@ -1063,6 +1470,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private void StopCore()
     {
+        FailAllPendingInputs("网页桥接服务已停止");
         unchecked
         {
             _sessionGeneration++;
@@ -1193,6 +1601,14 @@ public sealed class BrowserBridgeServer : IDisposable
         _sessionAuthenticationToken = string.Empty;
         _controlSocket = null;
         _frameSocket = null;
+        _controlCapabilities.Clear();
+        _issuedInputs.Clear();
+        while (_issuedInputOrder.TryDequeue(out _)) { }
+        _extensionVersion = string.Empty;
+        _exclusiveControlEnabled = false;
+        _exclusiveLeaseRemainingMs = 0;
+        _blockedInputCount = 0;
+        Volatile.Write(ref _viewportRevision, 0);
         SessionId = null;
         CaptureState = "Disconnected";
         LastFps = null;

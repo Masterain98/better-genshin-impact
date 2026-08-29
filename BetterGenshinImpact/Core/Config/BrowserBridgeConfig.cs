@@ -51,4 +51,10 @@ public partial class BrowserBridgeConfig : ObservableObject
     /// </summary>
     [ObservableProperty]
     private double _quality = 0.7;
+
+    /// <summary>
+    /// 是否向网页控制台输出逐条键鼠事件和桥接协议调试信息。
+    /// </summary>
+    [ObservableProperty]
+    private bool _enableInputTrace;
 }

@@ -17,6 +17,7 @@ using BetterGenshinImpact.GameTask.Common.Map.Maps;
 using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
 using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.GameTask.QuickTeleport.Assets;
+using BetterGenshinImpact.GameTask.WebCloudGenshin;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
 using Fischless.GameCapture;
@@ -66,9 +67,6 @@ public class TpTask
     private const int MapZoomWheelBurstIntervalMs = 15;
     private const int MapZoomWheelMeasureMinDelayMs = 120;
     private const double DefaultMapZoomLevelPerWheelNotch = 0.085;
-    private const double MapDragPixelsPerStep = 48d;
-    private const double MapDragFastStepRatio = 0.42d;
-    private const double MapDragFastDistanceRatio = 0.85d;
     private const double MapClickSafeMargin = 35d;
     private const double NearbyMapIconPatternMinSearchRadius = 120d;
     private const double NearbyMapIconPatternMaxSearchRadius = 260d;
@@ -1223,6 +1221,11 @@ public class TpTask
             {
                 throw;
             }
+            catch (WebInputException)
+            {
+                // 关键网页输入可能已经部分执行，自动重试会重复拖拽并造成状态失配。
+                throw;
+            }
             catch (Exception e)
             {
                 Logger.LogDebug(e, e.Message);
@@ -1753,276 +1756,91 @@ public class TpTask
         return (cursor.X - captureRect.X, cursor.Y - captureRect.Y);
     }
 
-    private static bool TryPickSafeMapDragStart(
-        double preferredX,
-        double preferredY,
-        double startMinX,
-        double startMaxX,
-        double startMinY,
-        double startMaxY,
-        double deltaX,
-        double deltaY,
-        double safeMinX,
-        double safeMaxX,
-        double safeMinY,
-        double safeMaxY,
-        double forbiddenWidth,
-        double forbiddenHeight,
-        double avoidPadding,
-        out double startX,
-        out double startY)
-    {
-        startX = 0;
-        startY = 0;
-        double bestX = 0;
-        double bestY = 0;
-        double bestDistance = double.MaxValue;
-
-        bool IsSafePoint(double x, double y)
-        {
-            return x >= safeMinX && x <= safeMaxX &&
-                   y >= safeMinY && y <= safeMaxY &&
-                   !(x < forbiddenWidth && y < forbiddenHeight);
-        }
-
-        void TryCandidate(double x, double y)
-        {
-            x = Math.Clamp(x, startMinX, startMaxX);
-            y = Math.Clamp(y, startMinY, startMaxY);
-            if (!IsSafePoint(x, y) || !IsSafePoint(x + deltaX, y + deltaY))
-            {
-                return;
-            }
-
-            double distance = Math.Pow(x - preferredX, 2) + Math.Pow(y - preferredY, 2);
-            if (distance < bestDistance)
-            {
-                bestDistance = distance;
-                bestX = x;
-                bestY = y;
-            }
-        }
-
-        double safeForbiddenX = forbiddenWidth + avoidPadding;
-        double safeForbiddenY = forbiddenHeight + avoidPadding;
-        double[] candidateXs =
-        [
-            preferredX,
-            startMinX,
-            startMaxX,
-            safeForbiddenX,
-            safeForbiddenX - deltaX
-        ];
-        double[] candidateYs =
-        [
-            preferredY,
-            startMinY,
-            startMaxY,
-            safeForbiddenY,
-            safeForbiddenY - deltaY
-        ];
-
-        foreach (double x in candidateXs)
-        {
-            foreach (double y in candidateYs)
-            {
-                TryCandidate(x, y);
-            }
-        }
-
-        if (bestDistance >= double.MaxValue)
-        {
-            return false;
-        }
-
-        startX = bestX;
-        startY = bestY;
-        return true;
-    }
-
     private async Task<(int SentDeltaX, int SentDeltaY, int Steps, double StartX, double StartY, double EndX, double EndY, double ActualDeltaX, double ActualDeltaY)> MouseMoveMap(int pixelDeltaX, int pixelDeltaY)
     {
-        // 起点向预期拖动方向的反方向偏移，并保留随机性；位移按可拖动地图区域裁剪。
-        double startX = 0;
-        double startY = 0;
-        double endX = 0;
-        double endY = 0;
-        int sentDeltaX = 0;
-        int sentDeltaY = 0;
-        GameCaptureRegion.GameRegionMove((rect, scale) =>
+        var systemInfo = TaskContext.Instance().SystemInfo;
+        var captureArea = systemInfo.CaptureAreaRect;
+        var scale = systemInfo.ScaleTo1080PRatio;
+        var plan = MapDragPlanner.Create(pixelDeltaX, pixelDeltaY, captureArea.Width, captureArea.Height, scale, Random.Shared);
+        var operationDelay = GetTeleportOperationDelay(TpConfig.DefaultTeleportOperationDelayMilliseconds);
+
+        if (TaskContext.Instance().IsWebCloud && TaskContext.Instance().Input is { } webInput)
         {
-            double expectedDeltaX = pixelDeltaX * scale;
-            double expectedDeltaY = pixelDeltaY * scale;
-            double edgePadding = Math.Max(8d * scale, 115d * scale);
-            double minX = edgePadding;
-            double maxX = rect.Width - edgePadding;
-            double minY = edgePadding;
-            double maxY = rect.Height - edgePadding;
-            double availableX = Math.Max(0, maxX - minX);
-            double availableY = Math.Max(0, maxY - minY);
-            double dragRatioByX = expectedDeltaX == 0 ? 1 : availableX / Math.Abs(expectedDeltaX);
-            double dragRatioByY = expectedDeltaY == 0 ? 1 : availableY / Math.Abs(expectedDeltaY);
-            double dragRatio = Math.Min(1, Math.Min(dragRatioByX, dragRatioByY));
-            double forbiddenWidth = 360d * scale;
-            double forbiddenHeight = 400d * scale;
-            double avoidPadding = Math.Max(4d, 6d * scale);
-
-            for (var attempt = 0; attempt < 12; attempt++)
+            var durationMs = plan.Steps * operationDelay;
+            if (WebInputTrace.IsEnabled)
             {
-                sentDeltaX = (int)(pixelDeltaX * dragRatio);
-                sentDeltaY = (int)(pixelDeltaY * dragRatio);
-                double sentActualDeltaX = sentDeltaX * scale;
-                double sentActualDeltaY = sentDeltaY * scale;
-                double startMinX = Math.Max(minX, minX - sentActualDeltaX);
-                double startMaxX = Math.Min(maxX, maxX - sentActualDeltaX);
-                double startMinY = Math.Max(minY, minY - sentActualDeltaY);
-                double startMaxY = Math.Min(maxY, maxY - sentActualDeltaY);
-                if (startMinX > startMaxX || startMinY > startMaxY)
-                {
-                    dragRatio *= 0.85d;
-                    continue;
-                }
-
-                double jitterX = (Random.Shared.NextDouble() - 0.5d) * rect.Width / 12d;
-                double jitterY = (Random.Shared.NextDouble() - 0.5d) * rect.Height / 12d;
-                double centeredStartX = rect.Width / 2d - sentActualDeltaX / 2d + jitterX;
-                double centeredStartY = rect.Height / 2d - sentActualDeltaY / 2d + jitterY;
-                if (TryPickSafeMapDragStart(
-                        centeredStartX,
-                        centeredStartY,
-                        startMinX,
-                        startMaxX,
-                        startMinY,
-                        startMaxY,
-                        sentActualDeltaX,
-                        sentActualDeltaY,
-                        minX,
-                        maxX,
-                        minY,
-                        maxY,
-                        forbiddenWidth,
-                        forbiddenHeight,
-                        avoidPadding,
-                        out startX,
-                        out startY))
-                {
-                    endX = startX + sentActualDeltaX;
-                    endY = startY + sentActualDeltaY;
-                    return (startX, startY);
-                }
-
-                dragRatio *= 0.85d;
+                Logger.LogDebug(
+                    "网页地图拖拽计划：From=({StartX:F1},{StartY:F1})，To=({EndX:F1},{EndY:F1})，Delta=({DeltaX},{DeltaY})，Steps={Steps}，DurationMs={DurationMs}，ViewportRevision={ViewportRevision}",
+                    plan.StartX,
+                    plan.StartY,
+                    plan.EndX,
+                    plan.EndY,
+                    plan.SentDeltaX,
+                    plan.SentDeltaY,
+                    plan.Steps,
+                    durationMs,
+                    BrowserBridgeServer.Instance.ViewportRevision);
             }
 
-            sentDeltaX = 0;
-            sentDeltaY = 0;
-            startX = Math.Clamp(rect.Width / 2d, minX, maxX);
-            startY = Math.Clamp(rect.Height / 2d, minY, maxY);
-            endX = startX;
-            endY = startY;
-            return (startX, startY);
-        });
+            var points = plan.Points.Select(point => new WebInputPoint(point.X, point.Y)).ToArray();
+            await webInput.MouseDragAsync(
+                plan.StartX,
+                plan.StartY,
+                plan.EndX,
+                plan.EndY,
+                points,
+                durationMs,
+                plan.Steps,
+                ct);
+            return (
+                plan.SentDeltaX,
+                plan.SentDeltaY,
+                plan.Steps,
+                plan.StartX,
+                plan.StartY,
+                plan.EndX,
+                plan.EndY,
+                plan.EndX - plan.StartX,
+                plan.EndY - plan.StartY);
+        }
 
-        double moveMouseLength = Math.Sqrt(sentDeltaX * sentDeltaX + sentDeltaY * sentDeltaY);
-        int steps = GetMapDragStepCount(moveMouseLength);
-        int[] stepX = GenerateSteps(sentDeltaX, steps);
-        int[] stepY = GenerateSteps(sentDeltaY, steps);
+        GameCaptureRegion.GameRegionMove((_, _) => (plan.StartX, plan.StartY));
         var startCursor = GetCursorPositionInCapture();
         Simulation.SendInput.Mouse.LeftButtonDown();
-        int movedX = 0;
-        int movedY = 0;
-        for (var i = 0; i < steps; i++)
+        try
         {
-            var i1 = i;
-            await Delay(GetTeleportOperationDelay(TpConfig.DefaultTeleportOperationDelayMilliseconds), ct);
-            movedX += stepX[i1];
-            movedY += stepY[i1];
-            if (_tpConfig.MapDragUseRelativeMove)
+            var previous = new MapDragPoint(plan.StartX, plan.StartY);
+            foreach (var point in plan.Points)
             {
-                GameCaptureRegion.GameRegionMoveBy((_, scale) => (stepX[i1] * scale, stepY[i1] * scale));
-            }
-            else
-            {
-                GameCaptureRegion.GameRegionMove((_, scale) => (startX + movedX * scale, startY + movedY * scale));
+                await Delay(operationDelay, ct);
+                if (_tpConfig.MapDragUseRelativeMove)
+                {
+                    GameCaptureRegion.GameRegionMoveBy((_, _) => (point.X - previous.X, point.Y - previous.Y));
+                }
+                else
+                {
+                    GameCaptureRegion.GameRegionMove((_, _) => (point.X, point.Y));
+                }
+
+                previous = point;
             }
         }
+        finally
+        {
+            Simulation.SendInput.Mouse.LeftButtonUp();
+        }
 
-        Simulation.SendInput.Mouse.LeftButtonUp();
         var endCursor = GetCursorPositionInCapture();
-        return (sentDeltaX, sentDeltaY, steps, startX, startY, endX, endY, endCursor.X - startCursor.X, endCursor.Y - startCursor.Y);
-    }
-
-    private static int GetMapDragStepCount(double moveMouseLength)
-    {
-        if (moveMouseLength <= 0)
-        {
-            return 3;
-        }
-
-        return Math.Clamp((int)Math.Ceiling(moveMouseLength / MapDragPixelsPerStep), 5, 60);
-    }
-
-    private static int[] GenerateSteps(int delta, int steps)
-    {
-        if (steps <= 1)
-        {
-            return [delta];
-        }
-
-        var fastSteps = Math.Clamp((int)Math.Ceiling(steps * MapDragFastStepRatio), 1, steps);
-        var slowSteps = steps - fastSteps;
-        if (slowSteps == 0)
-        {
-            return DistributeSteps(delta, steps, _ => 1d);
-        }
-
-        var fastDelta = (int)Math.Round(delta * MapDragFastDistanceRatio);
-        var slowDelta = delta - fastDelta;
-        var fastPart = DistributeSteps(fastDelta, fastSteps, _ => 1d);
-        var slowPart = DistributeSteps(
-            slowDelta,
-            slowSteps,
-            i =>
-            {
-                var t = slowSteps <= 1 ? 1d : i / (double)(slowSteps - 1);
-                return 0.2d + 0.8d * Math.Cos(t * Math.PI / 2d);
-            });
-
-        var result = new int[steps];
-        Array.Copy(fastPart, 0, result, 0, fastPart.Length);
-        Array.Copy(slowPart, 0, result, fastPart.Length, slowPart.Length);
-        return result;
-    }
-
-    private static int[] DistributeSteps(int delta, int steps, Func<int, double> weightFactory)
-    {
-        var result = new int[steps];
-        if (steps == 0)
-        {
-            return result;
-        }
-
-        var weights = new double[steps];
-        var sum = 0d;
-        for (var i = 0; i < steps; i++)
-        {
-            weights[i] = Math.Max(0.001d, weightFactory(i));
-            sum += weights[i];
-        }
-
-        var remaining = delta;
-        for (var i = 0; i < steps; i++)
-        {
-            result[i] = (int)(delta * weights[i] / sum);
-            remaining -= result[i];
-        }
-
-        for (var i = 0; i < Math.Abs(remaining); i++)
-        {
-            result[i % steps] += remaining > 0 ? 1 : -1;
-        }
-
-        return result;
+        return (
+            plan.SentDeltaX,
+            plan.SentDeltaY,
+            plan.Steps,
+            plan.StartX,
+            plan.StartY,
+            plan.EndX,
+            plan.EndY,
+            endCursor.X - startCursor.X,
+            endCursor.Y - startCursor.Y);
     }
 
     private static double GetMoveDirectionCos(
@@ -2348,9 +2166,17 @@ public class TpTask
 
     private async Task<bool> TrySwitchArea(string areaName)
     {
+        var traceInput = WebInputTrace.IsEnabled;
+        if (traceInput)
+        {
+            Logger.LogDebug(
+                "区域切换：准备打开区域选择器，目标={Country}，点击1080P基准坐标=(1760,1020)",
+                areaName);
+        }
         GameCaptureRegion.GameRegionClick((rect, scale) => (rect.Width - 160 * scale, rect.Height - 60 * scale));
         var minCountryLocalized = this.stringLocalizer.WithCultureGet(this.cultureInfo, areaName);
         var candidatesText = "";
+        var lastLoggedCandidates = "";
         var stopwatch = Stopwatch.StartNew();
         while (stopwatch.ElapsedMilliseconds < SwitchAreaCandidateTimeoutMs)
         {
@@ -2358,15 +2184,40 @@ public class TpTask
             using var ra = CaptureToRectArea();
             var list = FindSwitchAreaCandidates(ra);
             candidatesText = FormatSwitchAreaCandidateTexts(list);
+            var candidateDetails = FormatSwitchAreaCandidateDetails(list);
+            if (traceInput && !string.Equals(candidateDetails, lastLoggedCandidates, StringComparison.Ordinal))
+            {
+                Logger.LogDebug(
+                    "区域切换：OCR候选更新，目标={Country}，候选={Candidates}",
+                    areaName,
+                    string.IsNullOrWhiteSpace(candidateDetails) ? "无" : candidateDetails);
+                lastLoggedCandidates = candidateDetails;
+            }
+
             var matchRect = list
                 .OrderByDescending(r => r.Y)
                 .FirstOrDefault(r => IsSwitchAreaCandidateMatch(r.Text, minCountryLocalized, areaName));
             if (matchRect != null)
             {
                 var clickedCandidateRect = new Rect(matchRect.X, matchRect.Y, matchRect.Width, matchRect.Height);
+                if (traceInput)
+                {
+                    Logger.LogDebug(
+                        "区域切换：命中候选并准备点击，目标={Country}，OCR文本={CandidateText}，区域=({X},{Y},{Width},{Height})",
+                        areaName,
+                        matchRect.Text,
+                        clickedCandidateRect.X,
+                        clickedCandidateRect.Y,
+                        clickedCandidateRect.Width,
+                        clickedCandidateRect.Height);
+                }
                 matchRect.Click();
                 await WaitForAreaSelectionApplied(areaName, minCountryLocalized, clickedCandidateRect);
                 RememberAreaSwitchCenterPoint(areaName);
+                if (traceInput)
+                {
+                    Logger.LogDebug("区域切换：候选点击后的界面等待结束，已记录目标区域中心点：{Country}", areaName);
+                }
                 Logger.LogInformation("切换到区域：{Country}", areaName);
                 return true;
             }
@@ -2473,6 +2324,16 @@ public class TpTask
                 .Where(text => !string.IsNullOrWhiteSpace(text))
                 .Distinct()
                 .Take(12));
+    }
+
+    private static string FormatSwitchAreaCandidateDetails(List<Region> candidates)
+    {
+        return string.Join(
+            " / ",
+            candidates
+                .Take(12)
+                .Select(candidate =>
+                    $"{NormalizeSwitchAreaCandidateText(candidate.Text)}@({candidate.X},{candidate.Y},{candidate.Width},{candidate.Height})"));
     }
 
     private async Task SwitchToGroundMapLayerIfNeeded()

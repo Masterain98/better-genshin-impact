@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BetterGI 网页云控制台</title><link rel="stylesheet" href="/console/assets/console.css"></head>
+<body><div id="app">
+<header><h1>BetterGI 网页云控制台</h1><span id="connection" class="badge bad">未连接</span><span class="spacer"></span><button id="export">导出日志</button><button id="clear">清空</button><button id="autoscroll">自动滚动：开</button></header>
+<div id="banner">桥接服务已停止或画面已停滞。</div>
+<main><section class="preview-panel"><div class="preview-wrap"><img id="preview" alt="云原神实时调试预览"><div id="preview-empty">等待画面…</div></div><div id="metrics" class="metrics">分辨率 — · FPS — · 帧龄 — · 序号 —</div><div id="input-state" class="metrics">输入 — · 独占 —</div></section><section id="log" aria-label="当前会话日志"></section></main>
+<footer><span id="count">日志：0</span><span id="clients">客户端：0</span><span id="blocked">拦截：0</span><span id="addr"></span></footer>
+</div><script src="/console/assets/console.js"></script></body></html>

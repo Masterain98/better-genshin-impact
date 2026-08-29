@@ -201,6 +201,14 @@ internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
             return;
         }
 
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug(
+                "网页云原神键盘事件下发：Action={Action}, PhysicalCode={PhysicalCode}, VirtualKey={VirtualKey}",
+                action,
+                code,
+                virtualKey);
+        }
         _ = input.KeyEventAsync(action, code, virtualKey);
     }
 }
@@ -208,8 +216,7 @@ internal sealed class ChromeCdpKeyboardSimulator : IKeyboardSimulator
 internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 {
     private readonly ChromeCdpInputSimulator _sim;
-    private double _lastX = 960;
-    private double _lastY = 540;
+    private readonly ILogger<ChromeCdpMouseSimulator> _logger = App.GetLogger<ChromeCdpMouseSimulator>();
 
     public ChromeCdpMouseSimulator(ChromeCdpInputSimulator sim) => _sim = sim;
 
@@ -226,6 +233,13 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 
     public IMouseSimulator MoveMouseBy(int pixelDeltaX, int pixelDeltaY)
     {
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug(
+                "网页云原神鼠标相对移动下发：DeltaX={DeltaX}, DeltaY={DeltaY}",
+                pixelDeltaX,
+                pixelDeltaY);
+        }
         Input?.MouseMoveRelativeAsync(pixelDeltaX, pixelDeltaY);
         return this;
     }
@@ -233,17 +247,20 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
     public IMouseSimulator MoveMouseTo(double absoluteX, double absoluteY)
     {
         var gameScreenSize = TaskContext.Instance().SystemInfo.GameScreenSize;
-        _lastX = absoluteX / 65535d * gameScreenSize.Width;
-        _lastY = absoluteY / 65535d * gameScreenSize.Height;
-        Input?.MouseMoveAbsoluteAsync(_lastX, _lastY);
+        var x = absoluteX / 65535d * gameScreenSize.Width;
+        var y = absoluteY / 65535d * gameScreenSize.Height;
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug("网页云原神鼠标绝对移动下发：X={X:F1}, Y={Y:F1}", x, y);
+        }
+        Input?.MouseMoveAbsoluteAsync(x, y);
         return this;
     }
 
     public void Reset()
     {
         var gameScreenSize = TaskContext.Instance().SystemInfo.GameScreenSize;
-        _lastX = gameScreenSize.Width / 2d;
-        _lastY = gameScreenSize.Height / 2d;
+        Input?.ResetVirtualCursor(gameScreenSize.Width, gameScreenSize.Height);
     }
 
     public IMouseSimulator MoveMouseToPositionOnVirtualDesktop(double absoluteX, double absoluteY)
@@ -273,13 +290,25 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 
     public IMouseSimulator VerticalScroll(int scrollAmountInClicks)
     {
-        Input?.MouseWheelAsync(0, -scrollAmountInClicks * 120, _lastX, _lastY);
+        var input = Input;
+        var (x, y) = input?.GetVirtualCursor() ?? (960d, 540d);
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug("网页云原神鼠标垂直滚轮下发：Clicks={Clicks}, X={X:F1}, Y={Y:F1}", scrollAmountInClicks, x, y);
+        }
+        input?.MouseWheelAsync(0, -scrollAmountInClicks * 120);
         return this;
     }
 
     public IMouseSimulator HorizontalScroll(int scrollAmountInClicks)
     {
-        Input?.MouseWheelAsync(scrollAmountInClicks * 120, 0, _lastX, _lastY);
+        var input = Input;
+        var (x, y) = input?.GetVirtualCursor() ?? (960d, 540d);
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug("网页云原神鼠标水平滚轮下发：Clicks={Clicks}, X={X:F1}, Y={Y:F1}", scrollAmountInClicks, x, y);
+        }
+        input?.MouseWheelAsync(scrollAmountInClicks * 120, 0);
         return this;
     }
 
@@ -297,19 +326,39 @@ internal sealed class ChromeCdpMouseSimulator : IMouseSimulator
 
     private IMouseSimulator ButtonClick(string button, int clickCount)
     {
-        Input?.MouseClickAsync(_lastX, _lastY, button, holdMs: 50, clickCount);
+        var input = Input;
+        var (x, y) = input?.GetVirtualCursor() ?? (960d, 540d);
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug(
+                "网页云原神鼠标点击下发：X={X:F1}, Y={Y:F1}, Button={Button}, ClickCount={ClickCount}",
+                x, y, button, clickCount);
+        }
+        input?.MouseClickAsync(x, y, button, holdMs: 50, clickCount);
         return this;
     }
 
     private IMouseSimulator ButtonDown(string button)
     {
-        Input?.MouseDownAsync(_lastX, _lastY, button);
+        var input = Input;
+        var (x, y) = input?.GetVirtualCursor() ?? (960d, 540d);
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug("网页云原神鼠标按下下发：X={X:F1}, Y={Y:F1}, Button={Button}", x, y, button);
+        }
+        input?.MouseDownAsync(button);
         return this;
     }
 
     private IMouseSimulator ButtonUp(string button)
     {
-        Input?.MouseUpAsync(button, _lastX, _lastY);
+        var input = Input;
+        var (x, y) = input?.GetVirtualCursor() ?? (960d, 540d);
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug("网页云原神鼠标释放下发：X={X:F1}, Y={Y:F1}, Button={Button}", x, y, button);
+        }
+        input?.MouseUpAsync(button);
         return this;
     }
 }

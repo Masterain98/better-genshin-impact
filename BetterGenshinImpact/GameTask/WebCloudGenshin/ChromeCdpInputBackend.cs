@@ -1,22 +1,30 @@
-using BetterGenshinImpact.GameTask.Model.Area;
+using Microsoft.Extensions.Logging;
+using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.WebCloudGenshin;
 
 /// <summary>
-/// 网页云原神输入后端。
-/// 通过 BrowserBridgeServer 向 Chrome 扩展下发键鼠输入指令；
+/// 网页云原神输入后端。它是 BGI 侧虚拟鼠标位置的唯一状态源。
 /// 坐标使用 BetterGI 当前会话逻辑空间，由扩展端按视口换算为 CDP 输入坐标。
 /// </summary>
 public sealed class ChromeCdpInputBackend
 {
-    private Task SendAsync(string type, Dictionary<string, object?> extra)
-    {
-        return BrowserBridgeServer.Instance.SendControlAsync(type, extra);
-    }
+    private readonly ILogger<ChromeCdpInputBackend> _logger = App.GetLogger<ChromeCdpInputBackend>();
+    private readonly WebVirtualCursor _cursor = new();
 
-    /// <summary>键盘事件。physicalCode 如 "KeyW"，virtualKey 为 Windows VK（可为 0）。</summary>
+    private Task SendAsync(string type, Dictionary<string, object?> extra) =>
+        BrowserBridgeServer.Instance.SendControlAsync(type, extra);
+
+    public (double X, double Y) GetVirtualCursor() => _cursor.Position;
+
+    public void ResetVirtualCursor(double width, double height) => _cursor.Reset(width, height);
+
+    private void UpdateVirtualCursor(double x, double y) => _cursor.Set(x, y);
+
     public Task KeyEventAsync(string action, string physicalCode, int virtualKey = 0, bool repeat = false)
     {
         return SendAsync("key_event", new Dictionary<string, object?>
@@ -28,9 +36,9 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>绝对点击。x/y 为 BetterGI 当前会话逻辑坐标。</summary>
     public Task MouseClickAsync(double x, double y, string button = "left", int holdMs = 50, int clickCount = 1)
     {
+        UpdateVirtualCursor(x, y);
         return SendAsync("mouse_click", new Dictionary<string, object?>
         {
             ["x"] = x,
@@ -42,9 +50,9 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>绝对移动（不按键）。</summary>
     public Task MouseMoveAbsoluteAsync(double x, double y)
     {
+        UpdateVirtualCursor(x, y);
         return SendAsync("mouse_move_absolute", new Dictionary<string, object?>
         {
             ["x"] = x,
@@ -53,7 +61,6 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>相对移动（视角控制）。dx/dy 为逻辑像素增量。</summary>
     public Task MouseMoveRelativeAsync(double dx, double dy)
     {
         return SendAsync("mouse_move_relative", new Dictionary<string, object?>
@@ -63,22 +70,81 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>拖拽。</summary>
-    public Task MouseDragAsync(double fromX, double fromY, double toX, double toY, int durationMs = 400, int steps = 20)
+    /// <summary>原子拖拽，并等待扩展确认已经释放鼠标。</summary>
+    public async Task<WebInputAcknowledgement> MouseDragAsync(
+        double fromX,
+        double fromY,
+        double toX,
+        double toY,
+        IReadOnlyList<WebInputPoint>? points = null,
+        int durationMs = 400,
+        int steps = 20,
+        CancellationToken cancellationToken = default)
     {
-        return SendAsync("mouse_drag", new Dictionary<string, object?>
+        UpdateVirtualCursor(fromX, fromY);
+        var extra = new Dictionary<string, object?>
         {
             ["from"] = new Dictionary<string, double> { ["x"] = fromX, ["y"] = fromY },
             ["to"] = new Dictionary<string, double> { ["x"] = toX, ["y"] = toY },
             ["durationMs"] = durationMs,
             ["steps"] = steps,
             ["coordinateSpace"] = "bgi-logical",
-        });
+        };
+        if (points is { Count: > 0 })
+        {
+            extra["points"] = points.Select(point => new Dictionary<string, double>
+            {
+                ["x"] = point.X,
+                ["y"] = point.Y,
+            }).ToArray();
+        }
+
+        var viewportRevision = BrowserBridgeServer.Instance.ViewportRevision;
+        if (viewportRevision > 0)
+        {
+            extra["viewportRevision"] = viewportRevision;
+        }
+
+        var timeout = TimeSpan.FromMilliseconds(Math.Clamp(durationMs + 2_000, 3_000, 10_000));
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var acknowledgement = await BrowserBridgeServer.Instance.SendControlAndWaitForAckAsync(
+            "mouse_drag", extra, timeout, cancellationToken).ConfigureAwait(false);
+
+        if (acknowledgement.FinalX is { } finalX && acknowledgement.FinalY is { } finalY)
+        {
+            UpdateVirtualCursor(finalX, finalY);
+        }
+        else if (acknowledgement.Status == WebInputStatus.Completed)
+        {
+            UpdateVirtualCursor(toX, toY);
+        }
+
+        if (WebInputTrace.IsEnabled)
+        {
+            _logger.LogDebug(
+                "网页地图原子拖拽回执：Sequence={Sequence}，Status={Status}，ViewportRevision={ViewportRevision}，ElapsedMs={ElapsedMs}，Final=({FinalX},{FinalY})",
+                acknowledgement.Sequence,
+                acknowledgement.Status,
+                acknowledgement.ViewportRevision,
+                stopwatch.ElapsedMilliseconds,
+                acknowledgement.FinalX,
+                acknowledgement.FinalY);
+        }
+
+        if (acknowledgement.Status != WebInputStatus.Completed)
+        {
+            throw new WebInputException(
+                $"网页地图拖拽未完成：{acknowledgement.Error ?? acknowledgement.Status.ToString()}",
+                acknowledgement.Status,
+                acknowledgement.Sequence);
+        }
+
+        return acknowledgement;
     }
 
-    /// <summary>滚轮。</summary>
     public Task MouseWheelAsync(double deltaX, double deltaY, double x, double y)
     {
+        UpdateVirtualCursor(x, y);
         return SendAsync("mouse_wheel", new Dictionary<string, object?>
         {
             ["deltaX"] = deltaX,
@@ -89,9 +155,15 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>按下并保持指定鼠标按钮。</summary>
+    public Task MouseWheelAsync(double deltaX, double deltaY)
+    {
+        var (x, y) = GetVirtualCursor();
+        return MouseWheelAsync(deltaX, deltaY, x, y);
+    }
+
     public Task MouseDownAsync(double x, double y, string button = "left")
     {
+        UpdateVirtualCursor(x, y);
         return SendAsync("mouse_down", new Dictionary<string, object?>
         {
             ["x"] = x,
@@ -101,9 +173,15 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>释放指定鼠标按钮。</summary>
+    public Task MouseDownAsync(string button = "left")
+    {
+        var (x, y) = GetVirtualCursor();
+        return MouseDownAsync(x, y, button);
+    }
+
     public Task MouseUpAsync(string button, double x, double y)
     {
+        UpdateVirtualCursor(x, y);
         return SendAsync("mouse_up", new Dictionary<string, object?>
         {
             ["x"] = x,
@@ -113,9 +191,11 @@ public sealed class ChromeCdpInputBackend
         });
     }
 
-    /// <summary>幂等释放所有按键与鼠标按钮。</summary>
-    public Task ReleaseAllAsync()
+    public Task MouseUpAsync(string button = "left")
     {
-        return SendAsync("release_all", new Dictionary<string, object?>());
+        var (x, y) = GetVirtualCursor();
+        return MouseUpAsync(button, x, y);
     }
+
+    public Task ReleaseAllAsync() => SendAsync("release_all", new Dictionary<string, object?>());
 }

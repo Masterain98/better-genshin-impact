@@ -16,7 +16,8 @@ public sealed record WebConsoleLogEntry(
     string Level,
     string Source,
     string Message,
-    string? Exception);
+    string? Exception,
+    long Sequence = 0);
 
 /// <summary>
 /// 网页控制台中心：维护所有已连接的网页控制台 WebSocket 客户端，
@@ -38,7 +39,8 @@ public sealed class WebConsoleHub
     private readonly object _sessionLock = new();
     private CancellationTokenSource? _sessionCts;
 
-    private const int MaxHistory = 500;
+    private const int MaxHistory = 5000;
+    private long _nextSequence;
 
     private volatile bool _enabled;
 
@@ -108,6 +110,7 @@ public sealed class WebConsoleHub
             return;
         }
 
+        entry = entry with { Sequence = Interlocked.Increment(ref _nextSequence) };
         _history.Enqueue(entry);
         while (_history.Count > MaxHistory && _history.TryDequeue(out _))
         {
@@ -162,6 +165,9 @@ public sealed class WebConsoleHub
         }
     }
 
+    public Task SendAsync(WebSocket ws, object message) =>
+        TrySendAsync(ws, JsonSerializer.Serialize(message));
+
     public bool RegisterClient(WebSocket ws)
     {
         lock (_sessionLock)
@@ -200,6 +206,7 @@ public sealed class WebConsoleHub
         lock (_sessionLock)
         {
             ClearHistory();
+            Interlocked.Exchange(ref _nextSequence, 0);
             _sessionCts = new CancellationTokenSource();
             _clients = new ConcurrentDictionary<WebSocket, ConsoleClient>();
             _enabled = true;
